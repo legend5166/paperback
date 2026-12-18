@@ -1,0 +1,85 @@
+name: Paperback Android arm64 Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build signed arm64 APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      # GitHub-hosted Ubuntu runners provide Android SDK and NDK.
+      - name: Set Android NDK path
+        run: echo "ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
+
+      - name: Install Rust and Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      # The mobile core embeds compiled translations; msgfmt is required by its build script.
+      - name: Install gettext
+        run: sudo apt-get update && sudo apt-get install -y gettext
+
+      - name: Prepare private signing key
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_STORE_PASSWORD"
+          test -n "$ANDROID_KEY_PASSWORD"
+
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" \
+            | base64 --decode > "$RUNNER_TEMP/paperback-release.jks"
+
+          chmod 600 "$RUNNER_TEMP/paperback-release.jks"
+
+          {
+            echo "ANDROID_KEYSTORE_PATH=$RUNNER_TEMP/paperback-release.jks"
+            echo "ANDROID_KEY_ALIAS=$ANDROID_KEY_ALIAS"
+            echo "ANDROID_STORE_PASSWORD=$ANDROID_STORE_PASSWORD"
+            echo "ANDROID_KEY_PASSWORD=$ANDROID_KEY_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Release APKs
+        run: |
+          chmod +x android/gradlew
+          cargo android --release
+
+      - name: Upload arm64 APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: paperback-android-arm64-release
+          path: android/app/build/outputs/apk/release/app-arm64-v8a-release.apk
+          if-no-files-found: error
+          retention-days: 30
+---
+## 有几个问题
+1. 添加 yaml 工作流文件，除了在网页添加，可不可以先克隆我 fork 的仓库到本地，然后在本地添加这个文件，再 push 到远程？
+2. 不管用什么方式，添加了这个工作流文件后， 以后如果再同步上游官方仓库，是不是会有冲突？到时候还要手动解决冲突？如果是，如何解决？
+除了添加了这个工作流文件外，我什么文件也不动，不修改，不添加，会不会有冲突，如何解决？
