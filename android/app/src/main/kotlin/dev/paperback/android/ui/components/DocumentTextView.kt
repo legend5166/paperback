@@ -1,11 +1,14 @@
 package dev.paperback.android.ui.components
 
 import android.content.Intent
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
@@ -17,7 +20,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.takeOrElse
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
@@ -26,23 +32,35 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.core.net.toUri
 import dev.paperback.android.t
+import dev.paperback.android.ui.dialogs.FormulaDialog
 import dev.paperback.android.ui.state.DocumentTabState
 import dev.paperback.android.ui.state.lineIndexFor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.paperback.LinkAction
 import uniffi.paperback.MarkerType
+import uniffi.paperback.ReadingLayout
 import uniffi.paperback.SearchOptionsFfi
+
+/** Tall enough for a full-page illustration on a phone, short enough to leave its caption in view. */
+private const val MAX_PICTURE_HEIGHT = 480
+
+/** A picture's placeholder text becomes its caption, a little smaller than the text around it. */
+private const val CAPTION_SCALE = 0.875f
 
 /** Bold alone left a chapter title the same size as the prose under it, flattening the book's structure on screen. */
 private val HEADING_SCALES = floatArrayOf(1.6f, 1.45f, 1.3f, 1.18f, 1.08f, 1f)
@@ -70,6 +88,16 @@ fun DocumentTextView(
 			onLineIndexChange(targetIndex)
 		}
 	}
+	var formulaPage by remember { mutableStateOf<String?>(null) }
+	formulaPage?.let { page -> FormulaDialog(page) { formulaPage = null } }
+	val showFormula: (Long) -> Unit = { position -> formulaPage = docState.session.formulaPage(position, true) }
+	val maxWidthPx = LocalWindowInfo.current.containerSize.width
+	// Built off the main thread, since it walks every marker in the book; text shows straight away and pictures join it once this is ready.
+	val pictures by produceState<ReadingPictures?>(null, docState.session) {
+		val layout = withContext(Dispatchers.IO) { ReadingLayout(docState.session) }
+		value = ReadingPictures(layout, maxWidthPx)
+		awaitDispose { layout.close() }
+	}
 	var listModifier = Modifier.fillMaxSize().semantics { isTraversalGroup = true }
 	if (readability.background.isSpecified) {
 		listModifier = listModifier.background(readability.background)
@@ -87,6 +115,28 @@ fun DocumentTextView(
 			val pos = docState.session.positionFromLine(lineNum)
 			val lineText = docState.session.getLineText(pos).trimEnd()
 			val markers = docState.session.getLineMarkers(lineNum)
+			val loader = pictures
+			val mayHavePicture = markers.any { it.mtype == MarkerType.IMAGE } && markers.none { it.mtype == MarkerType.LINK }
+			val picture = if (mayHavePicture && loader != null) {
+				val loaded by produceState(loader.cached(pos), loader, pos) {
+					if (value == null) value = loader.load(pos)
+				}
+				loaded
+			} else {
+				null
+			}
+			// Decorative: the placeholder under it, which TalkBack reads, already says what it shows.
+			if (picture != null) {
+				Image(
+					bitmap = picture,
+					contentDescription = null,
+					contentScale = ContentScale.Fit,
+					modifier = Modifier
+						.fillMaxWidth()
+						.heightIn(max = MAX_PICTURE_HEIGHT.dp)
+						.padding(top = readability.paragraphSpacing)
+				)
+			}
 			if (lineText.isNotBlank()) {
 				val bringIntoViewRequester = remember { BringIntoViewRequester() }
 				var isTemporaryFocusTarget by remember { mutableStateOf(lineIndexToFocus == index) }
@@ -215,7 +265,35 @@ fun DocumentTextView(
 				} else {
 					emptyList()
 				}
-				val allActions = searchActions + lineActions(pos)
+				val formulas = markers.filter { it.mtype == MarkerType.FORMULA && it.reference.isNotEmpty() }.map { marker ->
+					val start = lineText.utf16Index((marker.position - pos).toInt())
+					val end = lineText.utf16Index((marker.position - pos + marker.length).toInt())
+					marker.position to (start until end)
+				}
+				val formulaActions = formulas.map { (position, span) ->
+					val name = if (formulas.size == 1) {
+						// TRANSLATORS: Accessibility action on a paragraph holding a formula, opening it on its own, drawn as math
+						t("Show Formula")
+					} else {
+						// TRANSLATORS: Accessibility action on a paragraph holding several formulas, opening one on its own, drawn as math; {} is that formula as the text shows it
+						t("Show Formula: {}", lineText.substring(span.first, span.last + 1))
+					}
+					CustomAccessibilityAction(name) {
+						showFormula(position)
+						true
+					}
+				}
+				var textLayout by remember { mutableStateOf<TextLayoutResult?>(null) }
+				// A line with links leaves taps to them, and its formulas to the TalkBack action.
+				if (formulas.isNotEmpty() && markers.none { it.mtype == MarkerType.LINK }) {
+					textModifier = textModifier.pointerInput(formulas) {
+						detectTapGestures { offset ->
+							val at = textLayout?.getOffsetForPosition(offset) ?: return@detectTapGestures
+							formulas.firstOrNull { at in it.second }?.let { showFormula(it.first) }
+						}
+					}
+				}
+				val allActions = formulaActions + searchActions + lineActions(pos)
 				if (allActions.isNotEmpty()) {
 					textModifier = textModifier.semantics { customActions = allActions }
 				}
@@ -227,13 +305,16 @@ fun DocumentTextView(
 						fontSize = readability.textStyle.fontSize * scale,
 						lineHeight = readability.textStyle.lineHeight * scale
 					)
+				} else if (picture != null) {
+					readability.textStyle.copy(fontSize = readability.textStyle.fontSize * CAPTION_SCALE, textAlign = TextAlign.Center)
 				} else {
 					readability.textStyle
 				}
 				Text(
 					text = annotatedString,
 					style = textStyle,
-					modifier = textModifier
+					modifier = textModifier,
+					onTextLayout = { textLayout = it }
 				)
 				if (isTemporaryFocusTarget) {
 					LaunchedEffect(Unit) {

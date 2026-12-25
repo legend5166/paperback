@@ -353,7 +353,7 @@ fn make_all_documents_remove_action(
 		let paths_to_remove: Vec<String> =
 			indices.iter().filter_map(|&i| get_path_for_index(widgets.list, i)).collect();
 		{
-			let cfg = config.lock().unwrap();
+			let mut cfg = config.lock().unwrap();
 			for path in &paths_to_remove {
 				cfg.remove_document_history(path);
 			}
@@ -405,7 +405,7 @@ fn bind_all_documents_clear(
 			return;
 		}
 		{
-			let cfg = config.lock().unwrap();
+			let mut cfg = config.lock().unwrap();
 			let all_docs = cfg.get_all_documents();
 			{
 				let mut to_close = paths_to_close.lock().unwrap();
@@ -563,6 +563,8 @@ fn bind_all_documents_layout(dialog: Dialog, layout: AllDocumentsLayout) {
 	ok_sizer.add_stretch_spacer(1);
 	ok_sizer.add(&ok_button, 0, SizerFlag::All, padding);
 	content_sizer.add_sizer(&ok_sizer, 0, SizerFlag::Expand, 0);
+	#[cfg(target_os = "macos")]
+	super::hide_close_button(dialog, ok_button);
 	content_sizer.add(
 		&status_bar,
 		0,
@@ -681,7 +683,7 @@ fn update_open_button_for_index(list: DocumentList, open_button: Button, index: 
 fn update_locate_button(list: DocumentList, locate_button: Button) {
 	let indices = get_selected_indices(list);
 	// TRANSLATORS: Status of a document whose file could not be found on disk. Compared against the selected row's displayed status to decide whether the Locate button is enabled.
-	let enabled = if indices.len() == 1 { get_document_list_text(list, indices[0], 1) == t("Missing") } else { false };
+	let enabled = indices.len() == 1 && get_document_list_text(list, indices[0], 1) == t("Missing");
 	locate_button.enable(enabled);
 }
 
@@ -710,7 +712,7 @@ fn bind_all_documents_locate(
 		}
 		let Some(new_path) = file_dialog.get_path() else { return };
 		{
-			let cfg = config.lock().unwrap();
+			let mut cfg = config.lock().unwrap();
 			cfg.rename_document_path(&old_path, &new_path);
 			cfg.flush();
 		}

@@ -1,10 +1,14 @@
+pub mod anchor;
 pub mod audio;
 pub mod config;
+pub mod display;
 pub mod document;
 pub mod export;
 pub mod fetch;
 pub mod ffi_config;
+pub mod math;
 pub mod ocr;
+pub mod panics;
 pub mod parser;
 mod pdf_engine;
 pub mod reader_core;

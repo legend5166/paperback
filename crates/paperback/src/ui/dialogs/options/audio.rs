@@ -41,7 +41,7 @@ impl AudioSettings {
 		}
 	}
 
-	pub fn save(&self, config: &ConfigManager, book: Option<&str>) {
+	pub fn save(&self, config: &mut ConfigManager, book: Option<&str>) {
 		self.bookmark_sound_mode.save(config);
 		config.set_app_bool("sync_caret_to_audio", self.sync_caret_to_audio);
 		config.set_app_int("audio_seek_amount_seconds", self.audio_seek_amount_seconds);
@@ -88,7 +88,7 @@ impl SpeechSettings {
 		})
 	}
 
-	fn save(&self, config: &ConfigManager, book: Option<&str>) {
+	fn save(&self, config: &mut ConfigManager, book: Option<&str>) {
 		let (voice_key, rate_key, pitch_key) = keys(&self.engine);
 		config.set_app_string("tts_engine", &self.engine);
 		config.set_app_int("tts_paragraph_pause_ms", self.paragraph_pause_ms);
@@ -266,6 +266,9 @@ impl SpeechSection {
 		let voice_label_text = t("&Voice:");
 		let voice_label = StaticText::builder(&group).with_label(&voice_label_text).build();
 		let voice = Choice::builder(&group).build();
+		// Opening Settings is when voices installed since are looked for.
+		#[cfg(windows)]
+		read_aloud::forget_voices();
 		let voice_ids = Rc::new(RefCell::new(fill_voices(voice, voices(&settings.engine), settings.voice.as_deref())));
 		// TRANSLATORS: Label of the speech rate slider on the Audio tab of Settings
 		let rate_label = StaticText::builder(&group).with_label(&t("&Rate:")).build();

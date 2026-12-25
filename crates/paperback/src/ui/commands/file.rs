@@ -11,7 +11,6 @@ use crate::{
 	links,
 	ui::{
 		dialogs,
-		document_manager::DocumentManager,
 		main_window::{
 			close_active_document_announced, download_again, ensure_parser_ready_for_path, open_links,
 			rebuild_menu_bar, resolve_zip_path, update_title_from_manager,
@@ -37,32 +36,15 @@ pub fn open(ctx: &Ctx) {
 	// Windows hands back a multiple selection in no useful order, often the last file clicked first, so the tabs follow the folder instead.
 	let mut paths = dialog.get_paths();
 	paths.sort();
-	let mut opened_any = false;
 	for path in &paths {
 		let Some(path) = resolve_zip_path(ctx.frame, Path::new(path), ctx.config, false) else {
 			continue;
 		};
 		// One book that cannot be opened, or whose unknown type the reader declines to pick a reader for, does not stop the rest.
-		if ensure_parser_ready_for_path(ctx.frame, &path, ctx.config) && ctx.dm.lock().unwrap().open_file(ctx.dm, &path)
-		{
-			opened_any = true;
+		if ensure_parser_ready_for_path(ctx.frame, &path, ctx.config) {
+			ctx.dm.lock().unwrap().open_file(ctx.dm, &path);
 		}
 	}
-	if !opened_any {
-		return;
-	}
-	let Ok(dm_ref) = ctx.dm.try_lock() else {
-		return;
-	};
-	update_title_from_manager(ctx.frame, &dm_ref);
-	dm_ref.focus_document_text();
-	drop(dm_ref);
-	let menu_bar = menu::create_menu_bar(&ctx.config.lock().unwrap());
-	ctx.frame.set_menu_bar(menu_bar);
-	menu::update_menu_item_states(ctx.frame, true);
-	// A rebuilt menu bar has every item enabled; skipping this left Reopen Last Closed enabled and inert after a fresh-start open.
-	let has_reopen = ctx.dm.lock().unwrap().has_recently_closed();
-	menu::update_reopen_state(ctx.frame, has_reopen);
 }
 
 pub fn open_from_url(ctx: &Ctx) {
@@ -127,21 +109,14 @@ pub fn reopen_last_closed(ctx: &Ctx) {
 			// Put it back: the document was never reopened, so it is still the last closed one.
 			ctx.dm.lock().unwrap().push_recently_closed(path);
 			return;
-		} else if ctx.dm.lock().unwrap().open_file(ctx.dm, &path) {
-			let dm_ref = ctx.dm.lock().unwrap();
-			update_title_from_manager(ctx.frame, &dm_ref);
-			dm_ref.focus_document_text_announced();
-			drop(dm_ref);
-			let menu_bar = menu::create_menu_bar(&ctx.config.lock().unwrap());
-			ctx.frame.set_menu_bar(menu_bar);
-			menu::update_menu_item_states(ctx.frame, true);
+		} else {
+			ctx.dm.lock().unwrap().open_file(ctx.dm, &path);
 		}
 		let has_reopen = ctx.dm.lock().unwrap().has_recently_closed();
 		menu::update_reopen_state(ctx.frame, has_reopen);
 	}
 }
 
-// `try_lock`, because `reload_tab` can raise a password prompt whose event loop re-enters the menu handlers.
 pub fn reload(ctx: &Ctx) {
 	let Ok(mut dm) = ctx.dm.try_lock() else {
 		return;
@@ -154,29 +129,15 @@ pub fn reload(ctx: &Ctx) {
 		dm.active_tab().filter(|tab| tab.working_copy.is_some()).map(|tab| tab.file_path.to_string_lossy().into_owned())
 	{
 		drop(dm);
-		let (frame, label, from_keyboard) = (*ctx.frame, ctx.live_region_label, ctx.from_keyboard);
-		download_again(ctx.frame, ctx.dm, link, move |dm| {
-			announce_reloaded(&frame, dm, label, from_keyboard);
-		});
+		download_again(ctx.frame, ctx.dm, link, ctx.from_keyboard);
 		return;
 	}
-	if !dm.reload_tab(index, true) {
-		return;
-	}
-	announce_reloaded(ctx.frame, &dm, ctx.live_region_label, ctx.from_keyboard);
-}
-
-fn announce_reloaded(frame: &Frame, dm: &DocumentManager, live_region_label: StaticText, from_keyboard: bool) {
-	update_title_from_manager(frame, dm);
-	dm.update_status_bar();
-	// High, unlike the automatic reload's Medium, since the reader asked; `announce_for_command` adds the delay that lets it land after a closing menu's chain.
-	// TRANSLATORS: Announced by screen readers after a document was re-read from disk, either because the reader asked for it with F5 or because its file changed on disk
-	announce_for_command(live_region_label, from_keyboard, t("Document reloaded."));
+	dm.reload_tab(index, ctx.from_keyboard);
 }
 
 pub fn clear_recent_documents(ctx: &Ctx) {
 	{
-		let cfg = ctx.config.lock().unwrap();
+		let mut cfg = ctx.config.lock().unwrap();
 		if !cfg.has_recent_documents() {
 			// TRANSLATORS: Announced when clearing the Recent Documents list while it is already empty
 			announce_for_command(ctx.live_region_label, ctx.from_keyboard, t("No recent documents."));

@@ -2,7 +2,9 @@
 
 use std::{path::Path, rc::Rc, sync::Mutex};
 
-use paperback_core::{config::ConfigManager, document::ParseSettings, session::DocumentSession};
+use paperback_core::{
+	config::ConfigManager, display::DisplaySettings, document::ParseSettings, session::DocumentSession,
+};
 
 use super::{
 	DocumentManager,
@@ -10,15 +12,18 @@ use super::{
 };
 use crate::ui::readability::readability_style;
 
-/// The settings a scan is parsed with, read on the UI thread. A scan's page layout is kept under its own path, as any document's is.
+/// The settings a scan is parsed and shown with, read on the UI thread. A scan's page layout is kept under its own path, as any document's is.
 #[must_use]
-pub fn scan_parse_settings(config: &ConfigManager, path: &Path) -> ParseSettings {
-	parse_settings(config, &path.to_string_lossy())
+pub fn scan_parse_settings(config: &ConfigManager, path: &Path) -> (ParseSettings, DisplaySettings) {
+	(parse_settings(config, &path.to_string_lossy()), config.display_settings())
 }
 
 /// Safe on any thread: the scan's pages and the text stored with them.
-pub fn parse_scan(path: &Path, settings: ParseSettings) -> Result<DocumentSession, String> {
-	parse_with_text(path, settings)
+pub fn parse_scan(
+	path: &Path,
+	(settings, display): (ParseSettings, DisplaySettings),
+) -> Result<DocumentSession, String> {
+	parse_with_text(path, "", "", settings, display)
 }
 
 impl DocumentManager {
@@ -26,7 +31,7 @@ impl DocumentManager {
 	pub fn open_scan(&mut self, self_rc: &Rc<Mutex<Self>>, path: &Path) -> bool {
 		match self.find_tab_by_path(path) {
 			Some(_) => true,
-			None => self.open_file(self_rc, path),
+			None => self.open_file_now(self_rc, path),
 		}
 	}
 
@@ -34,10 +39,15 @@ impl DocumentManager {
 	pub fn show_parsed_scan(&mut self, path: &Path, session: DocumentSession) -> bool {
 		let Some(index) = self.find_tab_by_path(path) else { return false };
 		let style = readability_style(&self.config.lock().unwrap());
-		let tab = &mut self.tabs[index];
+		let tab = &self.tabs[index];
 		let unchanged = session.handle().document().buffer.content == tab.session.handle().document().buffer.content;
 		if !unchanged {
-			install_session(tab, session, false, &style);
+			self.anchor_places(index);
+			install_session(&mut self.tabs[index], session, false, &style);
+			if let Some(reading) = self.tabs[index].reading.as_mut() {
+				reading.outdated = true;
+			}
+			self.follow_text(index);
 		}
 		true
 	}

@@ -13,7 +13,7 @@ use wxdragon::{
 use super::{
 	bookmark_sounds::MoveUnit,
 	document_manager::{DocumentManager, tab_index_for_key},
-	menu, menu_ids,
+	menu, menu_ids, readability,
 	reader_ctrl::ReaderCtrl,
 };
 #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -42,6 +42,14 @@ pub(super) fn build_text_ctrl(
 		| TextCtrlStyle::Rich2
 		| if word_wrap { TextCtrlStyle::WordWrap } else { TextCtrlStyle::DontWrap };
 	let text_ctrl = ReaderCtrl::new(TextCtrl::builder(&panel).with_style(style).build());
+	// With a line length set, the column of text stays in the middle as the window changes width.
+	let widget = text_ctrl.widget();
+	widget.on_size(move |event| {
+		event.skip(true);
+		if readability::line_length_set() {
+			readability::apply_margins(widget);
+		}
+	});
 	let dm_for_enter = Rc::clone(self_rc);
 	let frame_for_char = frame;
 	activation::bind_activation(text_ctrl.widget(), move |enter| {
@@ -289,12 +297,20 @@ pub(super) fn build_text_ctrl(
 }
 
 const fn is_selection_command(action: ActionId) -> bool {
-	matches!(action, ActionId::SetSelectionStart | ActionId::CopyFromSelectionStart | ActionId::JumpToSelectionStart)
+	matches!(
+		action,
+		ActionId::SetSelectionStart
+			| ActionId::CopyFromSelectionStart
+			| ActionId::JumpToSelectionStart
+			| ActionId::ExpandSelection
+			| ActionId::ReduceSelection
+			| ActionId::ReadSelection
+	)
 }
 
 // Takes the key and modifiers, not a `KeyboardEvent`, so it can be tested outside a running app; Shift and Alt chords are left for the reader's own bindings.
 #[cfg(not(target_os = "macos"))]
-const fn stock_edit_command(key: i32, control: bool, alt: bool, shift: bool) -> Option<i32> {
+pub(in crate::ui) const fn stock_edit_command(key: i32, control: bool, alt: bool, shift: bool) -> Option<i32> {
 	if !control || alt || shift {
 		return None;
 	}
@@ -397,7 +413,9 @@ fn try_navigate_line_by_column(
 
 fn show_reader_context_menu(text_ctrl: ReaderCtrl, dm: &Rc<Mutex<DocumentManager>>) {
 	text_ctrl.set_focus();
-	let on_image = dm.try_lock().is_ok_and(|dm| dm.image_file_name_at_caret().is_some());
+	let (on_image, has_selection) = dm.try_lock().map_or((false, false), |dm| {
+		(dm.image_file_name_at_caret().is_some(), dm.active_tab().is_some_and(|tab| tab.selection_range().is_some()))
+	});
 	let mut builder = Menu::builder();
 	if on_image {
 		// TRANSLATORS: Right-click context menu item and status text to save the picture under the caret to a file
@@ -408,6 +426,11 @@ fn show_reader_context_menu(text_ctrl: ReaderCtrl, dm: &Rc<Mutex<DocumentManager
 			&t("Read &text in picture"),
 			&t("Read the text in the picture"),
 		);
+		builder = builder.append_separator();
+	}
+	if has_selection {
+		// TRANSLATORS: Right-click context menu item and status text to export the selected text as plain text, HTML, or Markdown
+		builder = builder.append_item(menu_ids::EXPORT_SELECTION, &t("&Export selection..."), &t("Export selection"));
 		builder = builder.append_separator();
 	}
 	let mut menu = builder

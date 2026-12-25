@@ -1,33 +1,47 @@
-use std::{collections::HashSet, sync::Mutex};
+use std::{
+	collections::{HashMap, HashSet},
+	sync::{Arc, Mutex},
+};
 
 use crate::{
 	config::{Bookmark, ConfigManager, DocumentSpeech, NavigationUnit},
+	display::{DisplayMap, DisplaySettings},
 	document::{DocPos, PageLayout},
+	math::MathForm,
 	parser::ParserRegistry,
 	reader_core::{AUDIO_BOOKMARK_REACH_MS, audio_bookmark_navigate, bookmark_navigate},
+	session::DocumentSession,
 	speech::{RuleProblem, SpeechRule, Voice, apply_rules},
-	types::{BookmarkFfi, BookmarkStepFfi},
+	types::{BookmarkFfi, BookmarkStepFfi, TextEncodingFfi},
+	util::encoding::TextEncoding,
 };
 
 #[cfg_attr(feature = "uniffi", derive(uniffi::Object))]
 pub struct ConfigManagerFfi {
 	inner: Mutex<ConfigManager>,
+	/// Each open document's session, by path, for the words around its saved places. Locked after `inner`.
+	sessions: Mutex<HashMap<String, Arc<DocumentSession>>>,
 }
 
 // Outside the exported block so it exists without the FFI; uniffi::export doesn't expand cfg_attr, so the constructor below needs a literal `uniffi::constructor`.
 impl ConfigManagerFfi {
 	#[must_use]
 	pub fn new() -> Self {
-		Self { inner: Mutex::new(ConfigManager::new()) }
+		Self { inner: Mutex::new(ConfigManager::new()), sessions: Mutex::default() }
 	}
 
 	#[cfg(test)]
 	pub(crate) fn in_memory() -> Self {
-		Self { inner: Mutex::new(ConfigManager::in_memory()) }
+		Self { inner: Mutex::new(ConfigManager::in_memory()), sessions: Mutex::default() }
 	}
 
 	pub(crate) fn with<R>(&self, f: impl FnOnce(&ConfigManager) -> R) -> R {
 		f(&self.inner.lock().unwrap())
+	}
+
+	#[cfg(test)]
+	pub(crate) fn with_mut<R>(&self, f: impl FnOnce(&mut ConfigManager) -> R) -> R {
+		f(&mut self.inner.lock().unwrap())
 	}
 }
 
@@ -99,6 +113,27 @@ impl ConfigManagerFfi {
 		self.inner.lock().unwrap().associate_uri_with_local_file(&uri, &local_path);
 	}
 
+	/// Before any position of the document's is read or saved, and again whenever a new session replaces its old one, since the config keeps positions in the parsed text, and moves them to where their words are now if that text has changed.
+	pub fn set_display_map(&self, path: String, session: Arc<DocumentSession>) {
+		let mut inner = self.inner.lock().unwrap();
+		let mut sessions = self.sessions.lock().unwrap();
+		if let Some(old) = sessions.get(&path) {
+			inner.anchor_places(&path, old);
+		}
+		inner.follow_text(&path, &session);
+		sessions.insert(path, session);
+	}
+
+	/// When the document closes, so its positions are no longer converted for a session that's gone.
+	pub fn forget_display_map(&self, path: String) {
+		let mut inner = self.inner.lock().unwrap();
+		let session = self.sessions.lock().unwrap().remove(&path);
+		if let Some(session) = session {
+			inner.anchor_places(&path, &session);
+		}
+		inner.set_display_map(&path, &DisplayMap::default());
+	}
+
 	pub fn set_document_position(&self, path: String, position: DocPos) {
 		self.inner.lock().unwrap().set_document_position(&path, position);
 	}
@@ -109,6 +144,11 @@ impl ConfigManagerFfi {
 
 	pub fn seed_document_position(&self, path: String, position: DocPos) {
 		self.inner.lock().unwrap().seed_document_position(&path, position);
+	}
+
+	/// With the document's start position, so its own notes, such as a Kurzweil 1000 book's, become notes N moves between.
+	pub fn seed_document_notes(&self, path: String, session: Arc<DocumentSession>) {
+		self.inner.lock().unwrap().seed_document_notes(&path, session.document_notes());
 	}
 
 	/// `time_ms < 0` leaves the stored value alone, so a document that hasn't started playing can't wipe it.
@@ -165,6 +205,37 @@ impl ConfigManagerFfi {
 		PageLayout::applies_to(&path)
 	}
 
+	/// What a text document can be said to be in, in the order to list them, named in the app's language.
+	pub fn text_encodings(&self) -> Vec<TextEncodingFfi> {
+		TextEncoding::ALL
+			.iter()
+			.map(|encoding| TextEncodingFfi { name: encoding.name().to_string(), label: encoding.label() })
+			.collect()
+	}
+
+	/// The name of the encoding chosen for the document; `None` detects it.
+	pub fn get_document_encoding(&self, path: String) -> Option<String> {
+		self.inner.lock().unwrap().get_document_encoding(&path).map(|encoding| encoding.name().to_string())
+	}
+
+	pub fn set_document_encoding(&self, path: String, encoding: Option<String>) {
+		let encoding = encoding.as_deref().and_then(TextEncoding::for_name);
+		self.inner.lock().unwrap().set_document_encoding(&path, encoding);
+	}
+
+	pub fn get_math_form(&self) -> MathForm {
+		self.inner.lock().unwrap().get_math_form()
+	}
+
+	pub fn set_math_form(&self, form: MathForm) {
+		self.inner.lock().unwrap().set_math_form(form);
+	}
+
+	/// What to open every document with.
+	pub fn display_settings(&self) -> DisplaySettings {
+		self.inner.lock().unwrap().display_settings()
+	}
+
 	pub fn get_speech_rules(&self) -> Vec<SpeechRule> {
 		self.inner.lock().unwrap().get_speech_rules()
 	}
@@ -202,7 +273,7 @@ impl ConfigManagerFfi {
 	}
 
 	pub fn clear_recent_documents(&self) {
-		let inner = self.inner.lock().unwrap();
+		let mut inner = self.inner.lock().unwrap();
 		inner.clear_recent_documents();
 		inner.flush();
 	}
@@ -258,15 +329,27 @@ impl ConfigManagerFfi {
 	}
 
 	pub fn import_settings_from_file(&self, doc_path: String, import_path: String) {
-		self.inner.lock().unwrap().import_settings_from_file(&doc_path, &import_path);
+		let mut inner = self.inner.lock().unwrap();
+		inner.import_settings_from_file(&doc_path, &import_path);
+		if let Some(session) = self.sessions.lock().unwrap().get(&doc_path) {
+			inner.follow_text(&doc_path, session);
+		}
 	}
 
 	pub fn export_document_settings(&self, doc_path: String, export_path: String) {
-		self.inner.lock().unwrap().export_document_settings(&doc_path, &export_path);
+		let mut inner = self.inner.lock().unwrap();
+		if let Some(session) = self.sessions.lock().unwrap().get(&doc_path) {
+			inner.anchor_places(&doc_path, session);
+		}
+		inner.export_document_settings(&doc_path, &export_path);
 	}
 
 	pub fn flush(&self) {
-		self.inner.lock().unwrap().flush();
+		let mut inner = self.inner.lock().unwrap();
+		for (path, session) in self.sessions.lock().unwrap().iter() {
+			inner.anchor_places(path, session);
+		}
+		inner.flush();
 	}
 
 	/// The bookmark the reader is on: for an audio-only book (`audio_ms` set) the one within a moment of that time, otherwise the first whose start is in `start..end`, such as the paragraph being read.
@@ -280,7 +363,7 @@ impl ConfigManagerFfi {
 
 	/// A point bookmark at `position`, or at the playback time for an audio-only book. Saved straight away, as desktop does.
 	pub fn add_bookmark(&self, path: String, position: DocPos, audio_ms: Option<i64>, note: String) {
-		let inner = self.inner.lock().unwrap();
+		let mut inner = self.inner.lock().unwrap();
 		match audio_time(audio_ms) {
 			Some(ms) => inner.add_audio_bookmark(&path, position, ms, &note),
 			None => inner.add_bookmark(&path, position, position, &note),
@@ -290,7 +373,7 @@ impl ConfigManagerFfi {
 
 	/// Takes the bookmark as [`Self::bookmark_at`] or a row gave it, so a range bookmark made on desktop is removed whole.
 	pub fn remove_bookmark(&self, path: String, start: DocPos, end: DocPos, audio_ms: Option<i64>) {
-		let inner = self.inner.lock().unwrap();
+		let mut inner = self.inner.lock().unwrap();
 		match audio_time(audio_ms) {
 			Some(ms) => inner.remove_audio_bookmark(&path, ms),
 			None => inner.remove_bookmark(&path, start, end),
@@ -299,7 +382,7 @@ impl ConfigManagerFfi {
 	}
 
 	pub fn set_bookmark_note(&self, path: String, start: DocPos, end: DocPos, audio_ms: Option<i64>, note: String) {
-		let inner = self.inner.lock().unwrap();
+		let mut inner = self.inner.lock().unwrap();
 		match audio_time(audio_ms) {
 			Some(ms) => inner.update_audio_bookmark_note(&path, ms, &note),
 			None => inner.update_bookmark_note(&path, start, end, &note),
@@ -370,6 +453,7 @@ impl Default for ConfigManagerFfi {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::util::test_support::TempDir;
 
 	fn config() -> ConfigManagerFfi {
 		ConfigManagerFfi::in_memory()
@@ -442,5 +526,38 @@ mod tests {
 		let config = config();
 		config.add_bookmark("b.epub".into(), 5.into(), None, String::new());
 		assert!(!config.step_bookmark("b.epub".into(), 0.into(), None, true, true, true).any);
+	}
+
+	const BOOK: &str = "It was a bright cold day in April, and the clocks were striking thirteen, or so the story goes.\nWinston slipped quickly through the glass doors.\n";
+
+	fn at(text: &str, words: &str) -> DocPos {
+		DocPos::from_raw(text.find(words).unwrap())
+	}
+
+	#[test]
+	fn a_document_read_again_keeps_its_saved_places_on_their_words() {
+		let config = config();
+		config.set_display_map("b".into(), Arc::new(DocumentSession::from_text(BOOK)));
+		config.set_document_position("b".into(), at(BOOK, "striking"));
+		config.add_bookmark("b".into(), at(BOOK, "Winston"), None, String::new());
+		let new = format!("A new line.\n{BOOK}");
+		config.set_display_map("b".into(), Arc::new(DocumentSession::from_text(&new)));
+		assert_eq!(config.get_document_position("b".into()), at(&new, "striking"));
+		assert_eq!(config.with(|config| config.get_bookmarks("b"))[0].start, at(&new, "Winston"));
+	}
+
+	#[test]
+	fn exported_places_are_found_in_a_copy_that_reads_differently() {
+		let dir = TempDir::new("sidecar-places");
+		let file = dir.join_str("book.paperback");
+		let from = config();
+		from.set_display_map("b".into(), Arc::new(DocumentSession::from_text(BOOK)));
+		from.set_document_position("b".into(), at(BOOK, "clocks"));
+		from.export_document_settings("b".into(), file.clone());
+		let new = format!("A new line.\n{BOOK}");
+		let to = config();
+		to.set_display_map("b".into(), Arc::new(DocumentSession::from_text(&new)));
+		to.import_settings_from_file("b".into(), file);
+		assert_eq!(to.get_document_position("b".into()), at(&new, "clocks"));
 	}
 }

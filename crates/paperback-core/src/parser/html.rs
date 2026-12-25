@@ -16,7 +16,10 @@ use crate::{
 			image_text,
 		},
 		is_data_uri, is_external_url,
-		util::{path::extract_title_from_path, toc::build_toc_from_headings},
+		util::{
+			path::{extract_title_from_path, join_local},
+			toc::build_toc_from_headings,
+		},
 	},
 	t,
 	util::{encoding::decode_html, text::url_decode},
@@ -29,7 +32,11 @@ pub struct HtmlParser;
 
 impl Parser for HtmlParser {
 	fn parse(&self, context: &ParserContext) -> Result<Document> {
-		if Path::new(&context.file_path).extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zip")) {
+		// Calibre's `.htmlz` is a zip of the book's HTML and pictures.
+		if Path::new(&context.file_path)
+			.extension()
+			.is_some_and(|extension| extension.eq_ignore_ascii_case("zip") || extension.eq_ignore_ascii_case("htmlz"))
+		{
 			return super::epub::parse_html_zip(context);
 		}
 		tracing::debug!(path = %context.file_path, "parsing html file");
@@ -40,7 +47,8 @@ impl Parser for HtmlParser {
 			// TRANSLATORS: Error shown when an HTML file has no content; {} is the file path
 			anyhow::bail!(t("HTML file is empty: {}").replace("{}", &context.file_path));
 		}
-		let html_content = decode_html(&bytes, None);
+		let html_content =
+			context.encoding.map_or_else(|| decode_html(&bytes, None), |encoding| encoding.decode(&bytes));
 		let mut converter = HtmlToText::with_render_tables_inline(context.render_tables_inline)
 			.with_content_images(content_images(&html_content, &context.file_path));
 		converter.convert(&html_content, HtmlSourceMode::NativeHtml);
@@ -78,9 +86,10 @@ fn content_images(html: &str, file_path: &str) -> HashSet<String> {
 		.filter(|source| {
 			let relative = url_decode(source.split(['?', '#']).next().unwrap_or_default());
 			let mut header = Vec::new();
-			File::open(directory.join(relative))
-				.and_then(|file| file.take(PICTURE_HEADER_BYTES).read_to_end(&mut header))
-				.is_ok_and(|_| image_text::is_content_sized(&header))
+			join_local(directory, relative)
+				.and_then(|path| File::open(path).ok())
+				.is_some_and(|file| file.take(PICTURE_HEADER_BYTES).read_to_end(&mut header).is_ok())
+				&& image_text::is_content_sized(&header)
 		})
 		.cloned()
 		.collect()

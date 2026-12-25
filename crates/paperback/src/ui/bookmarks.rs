@@ -10,14 +10,14 @@ use wxdragon::prelude::*;
 use super::{
 	bookmark_sounds::BookmarkSoundMode,
 	dialogs,
-	document_manager::{DocumentManager, DocumentTab},
+	document_manager::{DocumentManager, DocumentTab, TextHold},
 	navigation::{
 		HistoryUpdate, doc_caret, doc_selected_range, move_to_offset_and_record_history, persist_navigation_history,
 	},
 };
 use crate::ui::navigation::{announce, announce_for_command};
 
-fn audio_bookmark_time(tab: &DocumentTab) -> Option<u64> {
+pub(crate) fn audio_bookmark_time(tab: &DocumentTab) -> Option<u64> {
 	if !tab.session.handle().document().audio_only {
 		return None;
 	}
@@ -26,7 +26,7 @@ fn audio_bookmark_time(tab: &DocumentTab) -> Option<u64> {
 }
 
 /// Must come after moving the caret, which seeks the audio to the start of the chapter.
-fn seek_to_audio_bookmark(tab: &mut DocumentTab, audio_ms: u64) {
+pub(crate) fn seek_to_audio_bookmark(tab: &mut DocumentTab, audio_ms: u64) {
 	if let Some(player) = tab.audio_player.as_mut() {
 		player.seek_to_ms(audio_ms);
 	}
@@ -160,6 +160,7 @@ pub fn handle_bookmark_dialog(
 	live_region_label: StaticText,
 	filter: BookmarkFilterType,
 ) {
+	let _hold = TextHold::new();
 	let Some((path, path_str, current_pos, snippets)) = doc_manager.lock().unwrap().active_tab().map(|tab| {
 		let path_str = tab.file_path.to_string_lossy().to_string();
 		let snippets = dialogs::text_snippets(&tab.session, &config.lock().unwrap().get_bookmarks(&path_str));
@@ -225,7 +226,7 @@ pub fn handle_toggle_bookmark(
 	let Some((start, end, path_str, audio_ms)) = bookmark_target(doc_manager) else {
 		return;
 	};
-	let cfg = config.lock().unwrap();
+	let mut cfg = config.lock().unwrap();
 	let existed = if let Some(ms) = audio_ms {
 		let here =
 			cfg.audio_bookmark_near(&path_str, ms, reader_core::AUDIO_BOOKMARK_REACH_MS).and_then(|bm| bm.audio_ms);
@@ -254,6 +255,7 @@ pub fn handle_bookmark_with_note(
 	live_region_label: StaticText,
 	from_keyboard: bool,
 ) {
+	let _hold = TextHold::new();
 	let Some((start, end, path_str, audio_ms)) = bookmark_target(doc_manager) else {
 		return;
 	};
@@ -277,7 +279,7 @@ pub fn handle_bookmark_with_note(
 	else {
 		return;
 	};
-	let cfg = config.lock().unwrap();
+	let mut cfg = config.lock().unwrap();
 	match (audio_ms, existing.as_ref().and_then(|bm| bm.audio_ms)) {
 		(Some(_), Some(existing_ms)) => cfg.update_audio_bookmark_note(&path_str, existing_ms, &note),
 		(Some(ms), None) => cfg.add_audio_bookmark(&path_str, start, ms, &note),

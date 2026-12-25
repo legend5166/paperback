@@ -231,8 +231,7 @@ class ReadingController(
 			}
 		} else if (speak) {
 			ttsManager.stop()
-			ttsManager.speak(text)
-			precacheNextContinuousSegment()
+			speakShown(tab, text)
 		} else if (announce) {
 			if (ttsManager.isPaused.value) {
 				ttsManager.stop()
@@ -294,8 +293,7 @@ class ReadingController(
 			_currentSegmentText.value = segment.text
 			saveTtsPositionToConfig(_ttsPosition.value)
 			ttsManager.stop()
-			ttsManager.speak(segment.text)
-			precacheNextContinuousSegment()
+			speakShown(tab, segment.text)
 		} else {
 			playNextSegment()
 		}
@@ -340,8 +338,7 @@ class ReadingController(
 		}
 		if (resume) {
 			ttsManager.stop()
-			ttsManager.speak(text)
-			precacheNextContinuousSegment()
+			speakShown(tab, text)
 		} else if (ttsManager.isPaused.value) {
 			// Otherwise a later resume would play the old paragraph's paused audio instead of the new position.
 			ttsManager.stop()
@@ -362,8 +359,7 @@ class ReadingController(
 		}
 		if (speak) {
 			ttsManager.stop()
-			ttsManager.speak(_currentSegmentText.value)
-			precacheNextContinuousSegment()
+			speakShown(tab, _currentSegmentText.value)
 		} else if (ttsManager.isPaused.value) {
 			// Otherwise a later resume would play the old paragraph's paused audio instead of the new position.
 			ttsManager.stop()
@@ -394,8 +390,7 @@ class ReadingController(
 			return
 		}
 		if (speak) {
-			ttsManager.speak(step.text)
-			precacheNextContinuousSegment()
+			speakShown(tab, step.text)
 		} else {
 			if (ttsManager.isPaused.value) {
 				ttsManager.stop()
@@ -416,13 +411,18 @@ class ReadingController(
 		announcer(cue)
 	}
 
+	/** [text] is what's shown at the reading position; a formula in it is spoken in words, however it's shown. */
+	private fun speakShown(tab: DocumentTabState, text: String) {
+		ttsManager.speak(tab.session.spokenText(_ttsPosition.value, text, ttsManager.voiceLanguage))
+		precacheNextContinuousSegment()
+	}
+
 	private fun playNextContinuousSegment() {
 		val tab = activeTab() ?: return
 		val step = paragraphStep(tab, _ttsPosition.value, SegmentDirectionFfi.NEXT)
 		if (step.found) {
 			landOn(step)
-			ttsManager.speak(step.text)
-			precacheNextContinuousSegment()
+			speakShown(tab, step.text)
 		}
 	}
 
@@ -438,7 +438,7 @@ class ReadingController(
 	private fun precacheNextContinuousSegment() {
 		if (shouldStopAfterFindMatch()) return
 		val tab = activeTab() ?: return
-		val next = tab.session.readingAhead(_ttsPosition.value).next
+		val next = tab.session.readingAhead(_ttsPosition.value, ttsManager.voiceLanguage).next
 		if (next.isNotEmpty()) {
 			ttsManager.precache(next)
 		}
@@ -458,8 +458,7 @@ class ReadingController(
 				return
 			}
 			ttsManager.stop()
-			ttsManager.speak(step.text)
-			precacheNextContinuousSegment()
+			speakShown(tab, step.text)
 		}
 	}
 
@@ -531,7 +530,28 @@ class ReadingController(
 		return narration.seekToMs(targetMs)
 	}
 
+	/** The Listen screen's Book progress slider: a recording seeks by its time, anything else moves to that share of the text, and speech carries on from there. */
+	fun scrubToPercent(percent: Int) {
+		val target = percent.coerceIn(0, MAX_PERCENT)
+		if (seekAudioToPercent(target)) return
+		val tab = activeTab() ?: return
+		jumpToFoundPosition(tab.session.positionFromPercent(target), resume = ttsManager.isSpeaking.value)
+	}
+
+	/** A percent's place can round back to the percent it came from, so a TalkBack swipe goes on a little further until the book has moved. */
+	fun stepPercent(delta: Int) {
+		val start = progressPercent() ?: return
+		for (distance in 1..MAX_STEP_TRIES) {
+			val target = start + delta * distance
+			if (target !in 0..MAX_PERCENT) return
+			scrubToPercent(target)
+			if (progressPercent() != start) return
+		}
+	}
+
 	private companion object {
+		const val MAX_PERCENT = 100
+		const val MAX_STEP_TRIES = 3
 		val WHITESPACE_REGEX = "\\s+".toRegex()
 	}
 }

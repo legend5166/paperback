@@ -45,6 +45,8 @@ final class BookView: UIScrollView {
 	var onFocusChange: ((Int) -> Void)?
 	/// A link to follow, as its unit and its index among the unit's links.
 	var onFollowLink: ((Int, Int) -> Void)?
+	/// Opens the formula at a position on its own.
+	var onShowFormula: ((Int64) -> Void)?
 	/// A three-finger flick, forward or back, reporting whether there was a page to go to.
 	var onPageScroll: ((Bool) -> Bool)?
 	/// The units holding a bookmark, in order, for the Bookmarks rotor.
@@ -348,10 +350,12 @@ final class BookView: UIScrollView {
 				}
 			} else if let picture = model.picture(index) {
 				let view = nextPictureView()
-				view.image = picture
-				// Line art is often black ink on nothing, which a dark page would swallow, so it gets a sheet of light paper.
-				let onDark = traitCollection.userInterfaceStyle == .dark && picture.hasTransparency
-				view.backgroundColor = onDark ? UIColor(red: 0.984, green: 0.973, blue: 0.953, alpha: 1) : nil
+				let darkPage = traitCollection.userInterfaceStyle == .dark
+				let lightened = darkPage ? model.darkPagePicture(index) : nil
+				view.image = lightened ?? picture
+				// Any other picture with transparency, such as a colored drawing, would still lose its dark parts on a dark page, so it gets a sheet of light paper.
+				let onSheet = darkPage && lightened == nil && picture.hasTransparency
+				view.backgroundColor = onSheet ? UIColor(red: 0.984, green: 0.973, blue: 0.953, alpha: 1) : nil
 				let size = pictureSize(picture, width: frame.width)
 				view.frame = CGRect(
 					x: frame.midX - size.width / 2, y: frame.minY, width: size.width, height: size.height)
@@ -429,12 +433,14 @@ final class BookView: UIScrollView {
 		cellFrame(column: column, span: span, of: columns, in: frame(forUnits: rows))
 	}
 
-	func hit(_ point: CGPoint) -> (unit: Int, link: Int?)? {
+	func hit(_ point: CGPoint) -> (unit: Int, link: Int?, formula: Int64?)? {
 		guard let offset = pageFrames.firstIndex(where: { $0.contains(point) }) else { return nil }
 		let index = pageStart + offset
-		guard let label = labelOfUnit[index] else { return (index, nil) }
+		guard let label = labelOfUnit[index] else { return (index, nil, nil) }
 		let unit = model.unit(index)
-		guard !unit.links.isEmpty, let text = label.attributedText else { return (index, nil) }
+		guard !unit.links.isEmpty || !unit.formulas.isEmpty, let text = label.attributedText else {
+			return (index, nil, nil)
+		}
 		let storage = NSTextStorage(attributedString: text)
 		let manager = NSLayoutManager()
 		let container = NSTextContainer(size: label.bounds.size)
@@ -445,13 +451,17 @@ final class BookView: UIScrollView {
 		let location = convert(point, to: label)
 		let glyph = manager.glyphIndex(for: location, in: container)
 		guard manager.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(location)
-		else { return (index, nil) }
+		else { return (index, nil, nil) }
 		let character = manager.characterIndexForGlyph(at: glyph)
 		let link = unit.links.firstIndex { link in
 			guard let range = unit.range(of: link) else { return false }
 			return NSRange(range, in: unit.text).contains(character)
 		}
-		return (index, link)
+		let formula = unit.formulas.first { formula in
+			guard let range = unit.range(of: formula) else { return false }
+			return NSRange(range, in: unit.text).contains(character)
+		}
+		return (index, link, formula?.position)
 	}
 
 	// MARK: Moving through the book

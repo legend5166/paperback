@@ -23,6 +23,13 @@ use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Source};
 use rodio_wsola::WsolaSourceExt;
 use zip::ZipArchive;
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use crate::xhe_aac::XheAacSource;
+use crate::{
+	audio_file::AudioFile,
+	opus_source::{OpusSource, is_ogg_opus},
+};
+
 /// Leaves enough of the file to play out, so a seek past the end moves on to the next source instead of replaying this one.
 const END_MARGIN_MS: u64 = 100;
 
@@ -45,7 +52,7 @@ const VOLUME_STEP: f32 = 0.1;
 
 const SPEED_POLL_PERIOD: Duration = Duration::from_millis(20);
 
-type FileDecoder = Decoder<BufReader<fs::File>>;
+type FileDecoder = Box<dyn Source + Send>;
 
 thread_local! {
 	static AUDIO_DEVICE: RefCell<Weak<MixerDeviceSink>> = const { RefCell::new(Weak::new()) };
@@ -334,14 +341,14 @@ impl AudioPlayer {
 		let path = match resolve_source_path(&location, &self.cache_dir) {
 			Ok(path) => path,
 			Err(err) => {
-				tracing::warn!(source_index, ?location, error = %err, "failed to prepare audio source");
+				tracing::warn!(source_index, ?location, error = %format!("{err:#}"), "failed to prepare audio source");
 				return false;
 			}
 		};
 		let mut decoder = match open_decoder(&path) {
 			Ok(decoder) => decoder,
 			Err(err) => {
-				tracing::warn!(source_index, path = %path.display(), error = %err, "failed to decode audio source");
+				tracing::warn!(source_index, path = %path.display(), error = %format!("{err:#}"), "failed to decode audio source");
 				return false;
 			}
 		};
@@ -417,14 +424,28 @@ fn open_shared_device(slot: &mut Weak<MixerDeviceSink>) -> Result<Rc<MixerDevice
 }
 
 fn open_decoder(path: &Path) -> Result<FileDecoder> {
-	let file = fs::File::open(path).with_context(|| format!("failed to open '{}'", path.display()))?;
+	let mut file = fs::File::open(path).with_context(|| format!("failed to open '{}'", path.display()))?;
+	if is_ogg_opus(&mut file).with_context(|| format!("failed to read '{}'", path.display()))? {
+		let source = OpusSource::new(file).with_context(|| format!("failed to decode '{}'", path.display()))?;
+		return Ok(Box::new(source));
+	}
 	// So a constant-bitrate MP3 with no duration header still reports `total_duration()`.
 	let byte_len = file.metadata().with_context(|| format!("failed to measure '{}'", path.display()))?.len();
+	let file = AudioFile::new(file).with_context(|| format!("failed to read '{}'", path.display()))?;
 	let mut builder = Decoder::builder().with_data(BufReader::new(file)).with_byte_len(byte_len).with_seekable(true);
 	if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
 		builder = builder.with_hint(extension);
 	}
-	builder.build().with_context(|| format!("failed to decode '{}'", path.display()))
+	let err = match builder.build() {
+		Ok(decoder) => return Ok(Box::new(decoder)),
+		Err(err) => err,
+	};
+	#[cfg(any(target_os = "macos", target_os = "windows"))]
+	match XheAacSource::open(path) {
+		Ok(source) => return Ok(Box::new(source)),
+		Err(err) => tracing::debug!(error = %format!("{err:#}"), "audio: not playable as xHE-AAC either"),
+	}
+	Err(err).with_context(|| format!("failed to decode '{}'", path.display()))
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -452,7 +473,7 @@ fn round_to_hundredth(value: f32) -> f32 {
 	(value * 100.0).round() / 100.0
 }
 
-/// `Decoder` needs a seekable file, so zip-embedded sources are extracted to the cache.
+/// Decoding needs a seekable file, so zip-embedded sources are extracted to the cache.
 fn resolve_source_path(location: &AudioLocation, cache_dir: &Path) -> Result<PathBuf> {
 	match location {
 		AudioLocation::File(path) => Ok(PathBuf::from(path)),
@@ -475,6 +496,11 @@ fn cache_file_name(archive: &str, entry: &str) -> String {
 	let mut hasher = DefaultHasher::new();
 	archive.hash(&mut hasher);
 	entry.hash(&mut hasher);
+	// Another book saved over the same path would otherwise play this one's cached audio.
+	if let Ok(metadata) = fs::metadata(archive) {
+		metadata.len().hash(&mut hasher);
+		metadata.modified().ok().hash(&mut hasher);
+	}
 	let ext = Path::new(entry).extension().and_then(|e| e.to_str()).unwrap_or("mp3");
 	format!("{:016x}.{ext}", hasher.finish())
 }
@@ -745,6 +771,34 @@ mod tests {
 		player.set_volume(MIN_VOLUME + 0.05);
 		assert!((player.decrease_volume() - MIN_VOLUME).abs() < f32::EPSILON, "clamps at the minimum");
 		assert!((player.decrease_volume() - MIN_VOLUME).abs() < f32::EPSILON, "stays at the minimum");
+	}
+
+	#[test]
+	fn decodes_an_m4b_whose_aac_config_sets_the_core_coder_flag() {
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/core_coder_flag.m4b");
+		let decoder = open_decoder(&path).unwrap();
+		assert!(decoder.take(4000).any(|sample| sample.abs() > 0.01), "decodes to sound rather than silence");
+	}
+
+	/// The fixture hums at 300 Hz for a second and at 900 Hz from there to 2.5 seconds.
+	#[test]
+	fn decodes_opus_whatever_the_file_is_called() {
+		let fixture =
+			Path::new(env!("CARGO_MANIFEST_DIR")).join("../paperback-core/tests/fixtures/audio/chapters.opus");
+		let dir = tempfile::tempdir().unwrap();
+		let as_ogg = dir.path().join("chapters.ogg");
+		fs::copy(&fixture, &as_ogg).unwrap();
+		for path in [&fixture, &as_ogg] {
+			let decoder = open_decoder(path).unwrap();
+			assert_eq!(decoder.total_duration().map(duration_ms), Some(2500));
+			assert!(decoder.take(48_000).any(|sample| sample.abs() > 0.1), "decodes to sound rather than silence");
+		}
+	}
+
+	#[test]
+	fn still_decodes_vorbis_in_ogg() {
+		let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../paperback-core/tests/fixtures/audio/chapters.ogg");
+		assert_eq!(open_decoder(&path).unwrap().total_duration().map(duration_ms), Some(2500));
 	}
 
 	#[test]

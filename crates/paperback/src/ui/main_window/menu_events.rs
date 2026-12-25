@@ -10,11 +10,16 @@ use wxdragon::{prelude::*, timer::Timer};
 use super::HotkeyHandle;
 use super::{
 	DocumentManager, FindDialogState, MainWindow, background, commands, dialogs, find, get_update_channel, help, menu,
-	menu_edit, menu_file, menu_go, menu_ids, menu_tools, menu_view, sleep_timer, update_title_from_manager, updater,
+	menu_edit, menu_file, menu_go, menu_ids, menu_tools, menu_view, sleep_timer, updater,
 };
+#[cfg(not(target_os = "macos"))]
+use crate::ui::reader_input;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 use crate::ui::scribe_conversion;
-use crate::{problem_report, ui::navigation::announce_for_command};
+use crate::{
+	problem_report,
+	ui::{availability, navigation::announce_for_command},
+};
 
 impl MainWindow {
 	pub(super) fn bind_menu_events(
@@ -46,10 +51,15 @@ impl MainWindow {
 				dm.catch_caret_up();
 			}
 			menu_view::sync_page_layout_items(&frame_copy, &dm_for_open, &config_for_open);
+			menu_view::sync_braille_code_items(&frame_copy, &dm_for_open, &config_for_open);
+			menu_view::sync_encoding_items(&frame_copy, &dm_for_open, &config_for_open);
 		});
 		frame.on_menu(move |event| {
 			let id = event.get_id();
-			if menu_view::handle_page_layout(&dm, id) {
+			if menu_view::handle_page_layout(&dm, id)
+				|| menu_view::handle_braille_code(&dm, id)
+				|| menu_view::handle_encoding(&dm, id)
+			{
 				return;
 			}
 			// Cleared whatever the outcome, so a key that led nowhere can't leave it set for a later menu click.
@@ -102,7 +112,7 @@ impl MainWindow {
 				}
 				menu_ids::TOGGLE_WORD_WRAP => {
 					let new_state = {
-						let cfg = config.lock().unwrap();
+						let mut cfg = config.lock().unwrap();
 						let v = !cfg.get_app_bool("word_wrap", false);
 						cfg.set_app_bool("word_wrap", v);
 						cfg.flush();
@@ -139,6 +149,9 @@ impl MainWindow {
 				}
 				menu_ids::EXPORT_TO_MARKDOWN => {
 					menu_file::handle_export_to_markdown(&frame_copy, &dm);
+				}
+				menu_ids::EXPORT_SELECTION => {
+					menu_file::handle_export_selection(&frame_copy, &dm);
 				}
 				menu_ids::SAVE_IMAGE => {
 					menu_file::handle_save_image(&frame_copy, &dm);
@@ -218,18 +231,7 @@ impl MainWindow {
 					help::handle_view_help_browser(&frame_copy);
 				}
 				menu_ids::VIEW_HELP_PAPERBACK => {
-					if help::handle_view_help_paperback(&frame_copy, &dm, &config) {
-						{
-							let dm_ref = dm.lock().unwrap();
-							update_title_from_manager(&frame_copy, &dm_ref);
-							dm_ref.restore_focus();
-						}
-						let menu_bar = menu::create_menu_bar(&config.lock().unwrap());
-						frame_copy.set_menu_bar(menu_bar);
-						menu::update_menu_item_states(&frame_copy, true);
-						let has_reopen = dm.lock().unwrap().has_recently_closed();
-						menu::update_reopen_state(&frame_copy, has_reopen);
-					}
+					help::handle_view_help_paperback(&frame_copy, &dm, &config);
 				}
 				menu_ids::CHECK_FOR_UPDATES => {
 					let channel = get_update_channel(&config.lock().unwrap());
@@ -265,8 +267,16 @@ impl MainWindow {
 /// Accelerators turn a shortcut into a menu command before the text control sees it, so the mark is set on `CHAR_HOOK`, the last point the key is still a key.
 /// On macOS `mac_shortcuts` sets the mark itself for menu shortcuts; this hook covers keys left to wxWidgets.
 /// On Windows Ctrl/Alt punctuation chords have no accelerator (see `menu::is_punctuation_chord`), so this hook runs them; plain punctuation stays with the book so typing elsewhere is never a shortcut.
-pub(super) fn bind_key_source(frame: &Frame, config: &Rc<Mutex<ConfigManager>>, from_keyboard: Rc<Cell<bool>>) {
+/// It is also where a shortcut for a command that can't run is answered: a disabled item takes its accelerator with it, so nothing downstream would ever hear the key (see `availability`).
+pub(super) fn bind_key_source(
+	frame: &Frame,
+	config: &Rc<Mutex<ConfigManager>>,
+	doc_manager: &Rc<Mutex<DocumentManager>>,
+	live_region_label: StaticText,
+	from_keyboard: Rc<Cell<bool>>,
+) {
 	let config = Rc::clone(config);
+	let dm = Rc::clone(doc_manager);
 	#[cfg(target_os = "windows")]
 	let frame_for_hook = *frame;
 	frame.bind_internal(EventType::CHAR_HOOK, move |event| {
@@ -285,6 +295,27 @@ pub(super) fn bind_key_source(frame: &Frame, config: &Rc<Mutex<ConfigManager>>, 
 			.and_then(|action| cfg.get_shortcut_chord(action))
 			.is_some_and(|chord| menu::is_punctuation_chord(&chord));
 		drop(cfg);
+		// Ahead of the mark below: nothing follows to read it, and it would be left for the next menu click.
+		let command = action.map(menu_ids::action_to_menu_id);
+		#[cfg(not(target_os = "macos"))]
+		let command = command.or_else(|| {
+			reader_input::stock_edit_command(key, event.control_down(), event.alt_down(), event.shift_down())
+		});
+		let missing = match command {
+			Some(id) => availability::unavailable(id, &dm),
+			None if availability::is_document_key(key, event.control_down(), event.alt_down(), event.shift_down()) => {
+				availability::missing_document(&dm)
+			}
+			None => None,
+		};
+		// A key typed into a field is the reader's own; the lookup is only paid for by a key that would be announced.
+		if let Some(missing) = missing
+			&& !availability::is_typing_in(event.get_event_object())
+		{
+			availability::announce(missing, live_region_label);
+			event.skip(false);
+			return;
+		}
 		if action.is_some() {
 			from_keyboard.set(true);
 		}

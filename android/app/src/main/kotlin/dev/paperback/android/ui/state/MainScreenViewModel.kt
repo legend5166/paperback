@@ -10,6 +10,7 @@ import android.widget.Toast
 import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.paperback.android.Translations
 import dev.paperback.android.assetLocaleTags
 import dev.paperback.android.bestLocaleMatch
 import dev.paperback.android.saveNow
@@ -34,7 +35,9 @@ import uniffi.paperback.DocumentSession
 import uniffi.paperback.ExportFormat
 import uniffi.paperback.HeadingTreeFfi
 import uniffi.paperback.LinkListFfi
+import uniffi.paperback.MathForm
 import uniffi.paperback.PageLayout
+import uniffi.paperback.TextEncodingFfi
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -44,6 +47,9 @@ private const val ACTIVE_DOCUMENT_KEY = "active_document"
 
 // The session offers no length of its own, but a hundred percent in is the end of the text.
 private const val END_PERCENT = 100
+
+/** Named as on iOS, which bundles the same file. */
+private const val SAMPLE_BOOK = "Alice's Adventures in Wonderland.epub"
 
 private fun DocumentSession.textLength(): Long = positionFromPercent(END_PERCENT)
 
@@ -349,6 +355,7 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 	private fun forgetClosedTabIO(closedTab: DocumentTabState) {
 		config.removeOpenedDocument(closedTab.documentUri)
 		config.setDocumentOpened(closedTab.documentUri, false)
+		config.forgetDisplayMap(closedTab.documentUri)
 		documentCache.directoryFor(closedTab.documentUri).deleteRecursively()
 	}
 
@@ -442,8 +449,13 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 			}
 			val docKey = config.getDocKey(uriString)
 			val password = providedPassword ?: config.getDocumentPassword(uriString)
-			val session = DocumentSession.newFfi(absolutePath, password, "", false, config.pageLayoutFor(uriString))
+			val layout = config.pageLayoutFor(uriString)
+			val encoding = config.getDocumentEncoding(uriString)
+			val session = DocumentSession.newFfi(absolutePath, password, "", false, layout, encoding, config.displaySettings())
+			// Before any position is read, since the config keeps them in the text as parsed, with any hidden images still in it.
+			config.setDisplayMap(uriString, session)
 			session.startPosition()?.let { config.seedDocumentPosition(uriString, it) }
+			config.seedDocumentNotes(uriString, session)
 			val savedPosition = config.getDocumentPosition(uriString)
 			if (providedPassword != null) {
 				config.setDocumentPassword(uriString, providedPassword)
@@ -469,7 +481,9 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 				isAudioOnly = session.isAudioOnlyFfi(),
 				localPath = absolutePath,
 				hasPageLayout = config.pageLayoutAppliesTo(absolutePath),
-				ownPageLayout = config.getDocumentPageLayout(uriString)
+				ownPageLayout = config.getDocumentPageLayout(uriString),
+				takesTextEncoding = session.takesTextEncoding(),
+				ownEncoding = encoding
 			)
 		} catch (e: Exception) {
 			val msg = e.message.orEmpty()
@@ -536,6 +550,27 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 		rereadTabs(currentTabs.filter { it.hasPageLayout && it.ownPageLayout == null })
 	}
 
+	fun setHideImages(hide: Boolean) {
+		if (hide == settings.hideImages.state.value) return
+		settings.hideImages.set(hide)
+		rereadTabs(currentTabs.toList(), sameText = true)
+	}
+
+	fun setMathForm(form: MathForm) {
+		if (form == settings.mathForm.state.value) return
+		settings.mathForm.set(form)
+		rereadTabs(currentTabs.toList(), sameText = true)
+	}
+
+	private var language = Translations.language
+
+	/** The books outlive the activity Android restarts for a new language, and formulas shown in words follow the app's. */
+	fun followLanguage() {
+		if (language == Translations.language) return
+		language = Translations.language
+		if (settings.mathForm.state.value == MathForm.WORDS) rereadTabs(currentTabs.toList(), sameText = true)
+	}
+
 	fun setDocumentPageLayout(layout: PageLayout?) {
 		val tab = currentTabs.getOrNull(currentActiveIndex) ?: return
 		if (!tab.hasPageLayout) return
@@ -548,26 +583,55 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 		if (config.pageLayoutFor(tab.documentUri) != before) rereadTabs(listOf(updated))
 	}
 
-	// Read again from the copy already parsed, so each tab stays where it is and keeps its reader's place.
-	private fun rereadTabs(tabs: List<DocumentTabState>) {
+	/** Asked for each time, as the labels follow the app's language. */
+	val textEncodings: List<TextEncodingFfi> get() = config.textEncodings()
+
+	fun setDocumentEncoding(encoding: String?) {
+		val tab = currentTabs.getOrNull(currentActiveIndex) ?: return
+		if (!tab.takesTextEncoding || encoding == tab.ownEncoding) return
+		config.setDocumentEncoding(tab.documentUri, encoding)
+		config.saveSoon()
+		val updated = tab.copy(ownEncoding = encoding)
+		currentTabs[currentActiveIndex] = updated
+		emitTabsState()
+		rereadTabs(listOf(updated))
+	}
+
+	/**
+	 * Read again from the copy already parsed, so each tab stays where it is and keeps its reader's place.
+	 * [sameText] is for a display setting, which leaves the parsed text alone, so the place carries over exactly rather than in proportion.
+	 */
+	private fun rereadTabs(tabs: List<DocumentTabState>, sameText: Boolean = false) {
 		if (tabs.isEmpty()) return
 		viewModelScope.launch(Dispatchers.IO) {
 			for (tab in tabs) {
 				val uri = tab.documentUri
 				val layout = config.pageLayoutFor(uri)
+				val encoding = config.getDocumentEncoding(uri)
+				val display = config.displaySettings()
 				val session = try {
-					DocumentSession.newFfi(tab.localPath, config.getDocumentPassword(uri), "", false, layout)
+					DocumentSession.newFfi(tab.localPath, config.getDocumentPassword(uri), "", false, layout, encoding, display)
 				} catch (_: Exception) {
 					continue
 				}
 				withContext(Dispatchers.Main) {
 					val index = currentTabs.indexOfFirst { it.docKey == tab.docKey }
 					// Closed meanwhile, or changed again and so read by a later pass.
-					if (index == -1 || config.pageLayoutFor(uri) != layout) return@withContext
+					val isStale = config.pageLayoutFor(uri) != layout ||
+						config.getDocumentEncoding(uri) != encoding ||
+						config.displaySettings() != display
+					if (index == -1 || isStale) return@withContext
 					val current = currentTabs[index]
 					val isActive = index == currentActiveIndex
 					val oldPosition = if (isActive) reading.ttsPosition.value else config.getDocumentPosition(uri)
-					val position = positionAfterReread(oldPosition, current.session.textLength(), session.textLength())
+					val position = if (sameText) {
+						session.toShown(current.session.toParsed(oldPosition))
+					} else {
+						session.placeFrom(current.session, oldPosition)
+							?: positionAfterReread(oldPosition, current.session.textLength(), session.textLength())
+					}
+					// Before the position is saved, so it's saved through the new session's map.
+					config.setDisplayMap(uri, session)
 					currentTabs[index] = current.copy(
 						session = session,
 						title = session.title().ifBlank { current.fileName },
@@ -703,6 +767,25 @@ class MainScreenViewModel(application: Application) : AndroidViewModel(applicati
 			}
 			withContext(Dispatchers.Main) {
 				emitTabsState()
+			}
+		}
+	}
+
+	/** The illustrated Alice that comes with the app, copied out once so it is the reader's own book, which keeps its place and recent-documents entry across updates. */
+	fun openSampleBook() {
+		viewModelScope.launch(Dispatchers.IO) {
+			val copy = File(context.filesDir, SAMPLE_BOOK)
+			try {
+				if (!copy.exists()) {
+					val partial = File(context.filesDir, "$SAMPLE_BOOK.part")
+					context.assets.open(SAMPLE_BOOK).use { input -> FileOutputStream(partial).use { input.copyTo(it) } }
+					partial.renameTo(copy)
+				}
+				withContext(Dispatchers.Main) { openDocument(Uri.fromFile(copy)) }
+			} catch (_: IOException) {
+				withContext(Dispatchers.Main) {
+					Toast.makeText(context, t("Failed to load document."), Toast.LENGTH_LONG).show()
+				}
 			}
 		}
 	}

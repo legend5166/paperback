@@ -86,6 +86,23 @@ final class AppViewModel {
 		}
 	}
 
+	/// The same key as desktop's Documents setting. The parsed text doesn't change, so each open book keeps its exact place.
+	var hideImages: Bool = false {
+		didSet {
+			guard hideImages != oldValue else { return }
+			configManager.setAppBool(key: "hide_images", value: hideImages)
+			readAgain(tabs, sameText: true)
+		}
+	}
+
+	var mathForm: MathForm = .asciiMath {
+		didSet {
+			guard mathForm != oldValue else { return }
+			configManager.setMathForm(form: mathForm)
+			readAgain(tabs, sameText: true)
+		}
+	}
+
 	var recentDocuments: [RecentDocument] = []
 
 	/// Every file picker opens in the folder the last picked file came from, as the system open dialogs do on Windows and macOS. iOS on its own reopens the last folder browsed, which cancelling or locating a book elsewhere moves.
@@ -116,6 +133,8 @@ final class AppViewModel {
 		appearanceChoice = Int(configManager.getAppInt(key: "appearance", defaultValue: 0))
 		highContrastText = configManager.getAppBool(key: "high_contrast_text", defaultValue: false)
 		pageLayout = configManager.getPageLayout()
+		hideImages = configManager.getAppBool(key: "hide_images", defaultValue: false)
+		mathForm = configManager.getMathForm()
 
 		reading.context = self
 		reading.onRequestBookmarkNote = { [weak self] target in
@@ -211,7 +230,7 @@ final class AppViewModel {
 		do {
 			let session = try Self.openSession(
 				path: path, password: password ?? configManager.getDocumentPassword(path: path),
-				pageLayout: configManager.pageLayoutFor(path: path))
+				pageLayout: configManager.pageLayoutFor(path: path), display: configManager.displaySettings())
 			activeTabId = addTab(url: url, session: session, scopeStarted: scopeStarted)
 			if track {
 				configManager.addRecentDocument(path: path)
@@ -229,11 +248,12 @@ final class AppViewModel {
 		}
 	}
 
-	nonisolated private static func openSession(path: String, password: String, pageLayout: PageLayout) throws
-		-> DocumentSession
-	{
+	nonisolated private static func openSession(
+		path: String, password: String, pageLayout: PageLayout, display: DisplaySettings
+	) throws -> DocumentSession {
 		try DocumentSession.newFfi(
-			filePath: path, password: password, forcedExtension: "", renderTablesInline: false, pageLayout: pageLayout)
+			filePath: path, password: password, forcedExtension: "", renderTablesInline: false, pageLayout: pageLayout,
+			display: display)
 	}
 
 	/// Nil when the active document isn't laid out as pages, and so has no page layout to choose.
@@ -262,12 +282,13 @@ final class AppViewModel {
 	@ObservationIgnored private(set) var readAgainTask: Task<Void, Never>?
 
 	/// Parsed off the main thread, as at launch, since a long PDF takes a while; each waits for the one before, and is dropped if the layout changed again while it parsed.
-	private func readAgain(_ readTabs: [DocumentTab]) {
+	/// `sameText` is for a display setting, which leaves the parsed text alone, so the place carries over exactly.
+	private func readAgain(_ readTabs: [DocumentTab], sameText: Bool = false) {
 		let requests = readTabs.map { tab in
 			let path = tab.url.path(percentEncoded: false)
 			return ReadAgainRequest(
 				id: tab.id, path: path, password: configManager.getDocumentPassword(path: path),
-				pageLayout: configManager.pageLayoutFor(path: path))
+				pageLayout: configManager.pageLayoutFor(path: path), display: configManager.displaySettings())
 		}
 		guard !requests.isEmpty else { return }
 		let previous = readAgainTask
@@ -276,27 +297,37 @@ final class AppViewModel {
 			let sessions = await Task.detached {
 				requests.map { request in
 					try? Self.openSession(
-						path: request.path, password: request.password, pageLayout: request.pageLayout)
+						path: request.path, password: request.password, pageLayout: request.pageLayout,
+						display: request.display)
 				}
 			}.value
 			for (request, session) in zip(requests, sessions) {
-				guard let session, configManager.pageLayoutFor(path: request.path) == request.pageLayout else {
+				guard let session, configManager.pageLayoutFor(path: request.path) == request.pageLayout,
+					configManager.displaySettings() == request.display
+				else {
 					continue
 				}
-				replaceSession(ofTab: request.id, with: session)
+				replaceSession(ofTab: request.id, with: session, sameText: sameText)
 			}
 		}
 	}
 
-	private func replaceSession(ofTab id: UUID, with session: DocumentSession) {
+	private func replaceSession(ofTab id: UUID, with session: DocumentSession, sameText: Bool) {
 		guard let index = tabs.firstIndex(where: { $0.id == id }), let old = tabs[index].session else { return }
 		let isActive = id == activeTabId
-		let position = positionAfterReadingAgain(
-			isActive ? reading.ttsPosition : tabs[index].currentPosition, from: old, to: session)
+		let oldPosition = isActive ? reading.ttsPosition : tabs[index].currentPosition
+		let position =
+			sameText
+			? session.toShown(parsed: old.toParsed(shown: oldPosition))
+			: session.placeFrom(old: old, position: oldPosition)
+				?? positionAfterReadingAgain(oldPosition, from: old, to: session)
 		bookModels[id] = nil
 		tabs[index].session = session
 		tabs[index].currentPosition = position
-		configManager.setDocumentPosition(path: tabs[index].url.path(percentEncoded: false), position: position)
+		let path = tabs[index].url.path(percentEncoded: false)
+		// Before the position is saved, so it's saved through the new session's map.
+		configManager.setDisplayMap(path: path, session: session)
+		configManager.setDocumentPosition(path: path, position: position)
 		guard isActive else { return }
 		// What is queued to be spoken is the old reading's text, so reading aloud starts again from the same place in the new one.
 		let wasSpeaking = reading.ttsManager.isSpeaking
@@ -309,9 +340,12 @@ final class AppViewModel {
 		let path = url.path(percentEncoded: false)
 		let title = session.title().isEmpty ? url.deletingPathExtension().lastPathComponent : session.title()
 		var tab = DocumentTab(title: title, url: url, session: session)
+		// Before any position is read, since the config keeps them in the text as parsed, with any hidden images still in it.
+		configManager.setDisplayMap(path: path, session: session)
 		if let start = session.startPosition() {
 			configManager.seedDocumentPosition(path: path, position: start)
 		}
+		configManager.seedDocumentNotes(path: path, session: session)
 		tab.currentPosition = configManager.getDocumentPosition(path: path)
 		tab.securityScopeURL = scopeStarted ? url : nil
 		tabs.append(tab)
@@ -339,6 +373,7 @@ final class AppViewModel {
 			let pageLayout = configManager.pageLayoutFor(path: url.path(percentEncoded: false))
 			return RestoreRequest(
 				path: path, url: url, password: password, pageLayout: pageLayout,
+				display: configManager.displaySettings(),
 				scopeStarted: url.startAccessingSecurityScopedResource())
 		}
 		restoreTask = Task {
@@ -347,7 +382,7 @@ final class AppViewModel {
 					Result {
 						try Self.openSession(
 							path: request.url.path(percentEncoded: false), password: request.password,
-							pageLayout: request.pageLayout)
+							pageLayout: request.pageLayout, display: request.display)
 					}
 				}
 			}.value
@@ -481,6 +516,7 @@ final class AppViewModel {
 			let position = tabs.first { $0.id == tab.id }?.currentPosition ?? tab.currentPosition
 			configManager.setDocumentPosition(path: path, position: position)
 		}
+		configManager.forgetDisplayMap(path: path)
 		configManager.removeOpenedDocument(path: path)
 		tab.securityScopeURL?.stopAccessingSecurityScopedResource()
 		tabs.removeAll { $0.id == tab.id }
@@ -835,6 +871,7 @@ private struct RestoreRequest: Sendable {
 	let url: URL
 	let password: String
 	let pageLayout: PageLayout
+	let display: DisplaySettings
 	let scopeStarted: Bool
 }
 
@@ -843,6 +880,7 @@ private struct ReadAgainRequest: Sendable {
 	let path: String
 	let password: String
 	let pageLayout: PageLayout
+	let display: DisplaySettings
 }
 
 /// Kept on the same page and as far into it, since a page holds the same words whatever its layout, though not in the same order or lines.

@@ -5,6 +5,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import uniffi.paperback.ConfigManagerFfi
+import uniffi.paperback.MathForm
 import uniffi.paperback.PageLayout
 
 /** Persisted on every write because Android can kill the process without a callback; [sanitize] also applies to the stored value so a bad config file can't reach the UI. */
@@ -44,7 +45,21 @@ class ReaderSettings(private val config: ConfigManagerFfi) {
 
 	val highContrastText = boolSetting("high_contrast_text", false)
 
+	// Same keys as iOS, so a reader's choice means the same on both.
+	val paperPage = boolSetting("paper_page", true)
+
+	/** 0 the system font, 1 serif. */
+	val readingFont = intSetting("reading_font", 0) { it.coerceIn(0, 1) }
+
 	val textMode = boolSetting("text_mode", false)
+
+	// The same key as desktop's Documents setting.
+	val hideImages = boolSetting("hide_images", false)
+
+	val mathForm = Setting<MathForm>(config.getMathForm()) {
+		config.setMathForm(it)
+		config.saveSoon()
+	}
 
 	val pageLayout = Setting<PageLayout>(config.getPageLayout()) {
 		config.setPageLayout(it)

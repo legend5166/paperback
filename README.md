@@ -41,7 +41,14 @@ cargo build --release
 
 The app is `target/release/paperback`. To keep your own settings safe while you test, set `PAPERBACK_CONFIG_DIR` to another directory, and the app keeps its configuration there instead.
 
-To build the packages a release ships, such as the Windows installer, the macOS disk image, and the Linux AppImage, run the following command:
+On Windows, SAPI 4 and 32-bit SAPI 5 voices speak through a 32-bit helper, which needs its own build. The app finds it under `target`:
+
+```
+rustup target add i686-pc-windows-msvc
+cargo build --release -p paperback-tts32 --target i686-pc-windows-msvc
+```
+
+To build the packages a release ships, such as the Windows installer, the macOS disk image, and the Linux AppImage, run the following command. On Windows it builds the helper too, so it needs the same target:
 
 ```
 cargo release
@@ -83,9 +90,9 @@ To build the iOS app, you need a Mac with Xcode. To build it and start it in the
 cargo ios run
 ```
 
-This builds the reading engine for devices and the Simulator, generates the Swift bindings and translations that the Xcode project uses, then builds the app and starts it. It uses the booted simulator, or the newest iPhone simulator if none is booted. To pick one, add `--simulator` with its name or UDID, like `--simulator "iPhone 17"`. To keep printing the app's output until it quits, add `--console`.
+This builds the reading engine for the Simulator (or only for devices with `--device`, below), generates the Swift bindings and translations that the Xcode project uses, then builds the app and starts it. It uses the booted simulator, or the newest iPhone simulator if none is booted. To pick one, add `--simulator` with its name or UDID, like `--simulator "iPhone 17"`. To keep printing the app's output until it quits, add `--console`.
 
-`cargo ios` (with no `run`) builds the Rust parts. Afterwards, you can also open `ios/Paperback.xcodeproj` and build in Xcode.
+`cargo ios` (with no `run`) builds the Rust parts for both devices and the Simulator. Afterwards, you can also open `ios/Paperback.xcodeproj` and build in Xcode.
 
 The Simulator doesn't work well with VoiceOver, so this is mostly for agents testing their work. To try Paperback yourself, run it on a device instead.
 
@@ -97,7 +104,7 @@ A free Apple account is enough; you don't need to join the Apple Developer Progr
 cargo ios run --device
 ```
 
-The first run sets up signing. It reads the team that is signed into Xcode, creates a bundle ID, and saves both in `~/.config/paperback-dev/ios-signing.xcconfig`. Every Paperback checkout uses that file to avoid running out of limits on free accounts when parallel checkouts and agent sessions are in use. Xcode then creates your certificate and provisioning profile and registers the device. If you're in several teams,  pick one with `--team`, the command will list them if the flag is required and missing. If several devices are paired, pick one with `--device` and its name. If the build says "No Accounts", sign in again under Xcode > Settings > Accounts. The saved login can expire while the account is still listed in Xcode, which is when this message appears.
+The first run sets up signing. It reads the team that is signed into Xcode, creates a bundle ID, and saves both in `~/.config/paperback-dev/ios-signing.xcconfig`. The app is called PaperBackDev on the home screen, so you can tell it apart from the App Store version. Every Paperback checkout uses that file to avoid running out of limits on free accounts when parallel checkouts and agent sessions are in use. Xcode then creates your certificate and provisioning profile and registers the device. If you're in several teams,  pick one with `--team`, the command will list them if the flag is required and missing. If several devices are paired, pick one with `--device` and its name. If the build says "No Accounts", sign in again under Xcode > Settings > Accounts. The saved login can expire while the account is still listed in Xcode, which is when this message appears.
 
 When an app signed with a free account is started for the first time, iOS asks you to trust its developer. To do so, open Settings > General > VPN & Device Management on the device and trust your certificate. These apps stop opening after 7 days; run the command again to reinstall.
 

@@ -139,12 +139,13 @@ impl MainWindow {
 			#[cfg(any(target_os = "windows", target_os = "linux"))]
 			&hotkey_handle,
 		);
-		menu_events::bind_key_source(&frame, &config, Rc::clone(&from_keyboard));
+		menu_events::bind_key_source(&frame, &config, &doc_manager, live_region_label, Rc::clone(&from_keyboard));
 		#[cfg(target_os = "macos")]
 		{
 			super::mac_shortcuts::keep_editing_keys_for_controls(frame);
 			let dm = Rc::clone(&doc_manager);
 			let dm_for_key = Rc::clone(&doc_manager);
+			let dm_for_unavailable = Rc::clone(&doc_manager);
 			super::mac_shortcuts::install(
 				frame,
 				Rc::clone(&config),
@@ -155,10 +156,15 @@ impl MainWindow {
 						dm.catch_caret_up();
 					}
 				},
+				move |id| {
+					super::availability::unavailable(id, &dm_for_unavailable)
+						.map(|missing| super::availability::announce(missing, live_region_label))
+						.is_some()
+				},
 			);
 		}
 		#[cfg(not(target_os = "windows"))]
-		window_events::bind_tab_cycling(&frame, &doc_manager);
+		window_events::bind_tab_cycling(&frame, &doc_manager, live_region_label);
 		window_events::bind_document_events(frame, &doc_manager, live_region_label);
 		let visibility = Rc::new(Visibility::new(frame));
 		#[cfg(target_os = "windows")]
@@ -206,8 +212,8 @@ impl MainWindow {
 	}
 
 	pub(super) fn note_update_refused(&self, at: SystemTime) {
-		let config = self.config.lock().unwrap();
-		set_update_refused(&config, at);
+		let mut config = self.config.lock().unwrap();
+		set_update_refused(&mut config, at);
 		// Paperback may be killed, or its computer shut down, before it would next save.
 		config.flush();
 	}
@@ -223,13 +229,7 @@ impl MainWindow {
 		if !self.ensure_parser_ready(&path) {
 			return false;
 		}
-		let result = self.doc_manager.lock().unwrap().open_file(&self.doc_manager, &path);
-		if result {
-			self.update_title();
-			self.update_recent_documents_menu();
-			self.doc_manager.lock().unwrap().focus_document_text();
-		}
-		result
+		self.doc_manager.lock().unwrap().open_file(&self.doc_manager, &path)
 	}
 
 	pub fn open_target(&self, target: Target, quit_if_picker_closed: bool) {
@@ -238,12 +238,6 @@ impl MainWindow {
 				self.open_file(&path, quit_if_picker_closed);
 			}
 			Target::Link(link) => open_links(&self.frame, &self.doc_manager, &self.config, vec![link]),
-		}
-	}
-
-	fn update_title(&self) {
-		if let Ok(dm) = self.doc_manager.try_lock() {
-			update_title_from_manager(&self.frame, &dm);
 		}
 	}
 
@@ -257,10 +251,6 @@ impl MainWindow {
 
 	fn ensure_parser_ready(&self, path: &Path) -> bool {
 		ensure_parser_ready_for_path(&self.frame, path, &self.config)
-	}
-
-	fn update_recent_documents_menu(&self) {
-		rebuild_menu_bar(&self.frame, &self.doc_manager, &self.config);
 	}
 }
 

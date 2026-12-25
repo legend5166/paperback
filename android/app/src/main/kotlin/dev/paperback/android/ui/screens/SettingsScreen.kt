@@ -35,6 +35,7 @@ import dev.paperback.android.ui.components.pickerAnchorColors
 import dev.paperback.android.ui.components.requestFocusIfPlaced
 import dev.paperback.android.ui.state.MainScreenViewModel
 import dev.paperback.android.ui.state.ReaderSettings
+import uniffi.paperback.MathForm
 import uniffi.paperback.PageLayout
 import kotlin.math.roundToInt
 
@@ -183,7 +184,11 @@ fun SettingsScreen(
 	val paragraphSpacing by settings.paragraphSpacing.state.collectAsStateWithLifecycle()
 	val textAlignment by settings.textAlignment.state.collectAsStateWithLifecycle()
 	val highContrastText by settings.highContrastText.state.collectAsStateWithLifecycle()
+	val paperPage by settings.paperPage.state.collectAsStateWithLifecycle()
+	val readingFont by settings.readingFont.state.collectAsStateWithLifecycle()
 	val pageLayout by settings.pageLayout.state.collectAsStateWithLifecycle()
+	val hideImages by settings.hideImages.state.collectAsStateWithLifecycle()
+	val mathForm by settings.mathForm.state.collectAsStateWithLifecycle()
 	val currentSpeechRate by viewModel.ttsManager.currentSpeechRate.collectAsStateWithLifecycle()
 	val currentPitch by viewModel.ttsManager.currentPitch.collectAsStateWithLifecycle()
 	val paragraphPauseMs by viewModel.ttsManager.paragraphPauseMs.collectAsStateWithLifecycle()
@@ -325,11 +330,52 @@ fun SettingsScreen(
 						// TRANSLATORS: Page layout choice in Settings: the document's own reading order is ignored and the columns of each page are found from where the text sits, then read one after the other. It suits documents whose text is read out of order, such as two-column layouts
 						t("By columns, ignoring the document's own order"),
 						// TRANSLATORS: Page layout choice in Settings: like reading by columns, but every line is kept apart instead of joined into paragraphs, which suits code, poetry and lists of clauses whose line breaks are the content
-						t("By columns, keeping every line apart")
+						t("By columns, keeping every line apart"),
+						// TRANSLATORS: Page layout choice in Settings: PDF and XPS pages are read in the order the document gives, like Automatic, but every line is kept apart instead of joined into paragraphs. No columns are looked for, so a table whose cells wrap over several lines keeps each cell together
+						t("In the document's own order, keeping every line apart")
 					),
 					selectedIndex = PageLayout.entries.indexOf(pageLayout),
 					onSelect = { viewModel.setPageLayout(PageLayout.entries[it]) }
 				)
+				ChoiceSetting(
+					// TRANSLATORS: Label for the picker choosing how the math formulas in documents are written in the text
+					label = t("Show math as"),
+					options = MathForm.entries.map {
+						when (it) {
+							// TRANSLATORS: Choice for "Show math as": formulas are written in AsciiMath, a plain text notation, such as x^2 + 1/2. AsciiMath is a name; don't translate it
+							MathForm.ASCII_MATH -> t("AsciiMath")
+
+							// TRANSLATORS: Choice for "Show math as": formulas are written out in words, such as "x squared plus one half"
+							MathForm.WORDS -> t("Plain words")
+
+							// TRANSLATORS: Choice for "Show math as": formulas are written in Nemeth Code, the braille code for math used mainly in the United States, in Unicode braille
+							MathForm.NEMETH -> t("Nemeth braille")
+
+							// TRANSLATORS: Choice for "Show math as": formulas are written in Unified English Braille, in Unicode braille
+							MathForm.UEB -> t("Unified English Braille")
+						}
+					},
+					selectedIndex = MathForm.entries.indexOf(mathForm),
+					onSelect = { viewModel.setMathForm(MathForm.entries[it]) }
+				)
+				Row(
+					modifier = Modifier
+						.fillMaxWidth()
+						.toggleable(
+							value = hideImages,
+							onValueChange = { viewModel.setHideImages(it) },
+							role = Role.Switch
+						).padding(vertical = 8.dp),
+					verticalAlignment = Alignment.CenterVertically,
+					horizontalArrangement = Arrangement.SpaceBetween
+				) {
+					// TRANSLATORS: Settings switch that leaves the pictures and figures of a document, and their descriptions, out of the text, so reading doesn't stop at them. Scanned pages and comic pages keep theirs, since there the picture is the page. Bookmarks stay where they are either way.
+					Text(t("Hide images and figures"), modifier = Modifier.weight(1f))
+					Switch(
+						checked = hideImages,
+						onCheckedChange = null
+					)
+				}
 				// Per-app languages only exist from Android 13; before that the only language is the phone's.
 				if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
 					LanguageRow()
@@ -417,7 +463,38 @@ fun SettingsScreen(
 					selectedIndex = textAlignment,
 					onSelect = { settings.textAlignment.set(it) }
 				)
+				Spacer(modifier = Modifier.height(16.dp))
+				ChoiceSetting(
+					// TRANSLATORS: Label for the picker choosing the typeface of book text
+					label = t("Font"),
+					options = listOf(
+						// TRANSLATORS: Font option using the phone's own sans-serif typeface
+						t("System"),
+						// TRANSLATORS: Font option using a serif typeface, as printed books do
+						t("Serif")
+					),
+					selectedIndex = readingFont,
+					onSelect = { settings.readingFont.set(it) }
+				)
 				Spacer(modifier = Modifier.height(8.dp))
+				Row(
+					modifier = Modifier
+						.fillMaxWidth()
+						.toggleable(
+							value = paperPage,
+							onValueChange = { settings.paperPage.set(it) },
+							role = Role.Switch
+						).padding(vertical = 8.dp),
+					verticalAlignment = Alignment.CenterVertically,
+					horizontalArrangement = Arrangement.SpaceBetween
+				) {
+					// TRANSLATORS: Toggle that gives the reading page a warm, paper-like tone in place of plain white or black
+					Text(t("Paper Page"), modifier = Modifier.weight(1f))
+					Switch(
+						checked = paperPage,
+						onCheckedChange = null
+					)
+				}
 				Row(
 					modifier = Modifier
 						.fillMaxWidth()

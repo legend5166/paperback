@@ -1,5 +1,6 @@
 mod app;
 mod audio;
+mod availability;
 mod background;
 mod bookmark_sounds;
 mod bookmarks;
@@ -11,6 +12,8 @@ mod external_caret;
 mod find;
 mod help;
 mod icon;
+#[cfg(target_os = "macos")]
+mod link_cache_macos;
 #[cfg(target_os = "windows")]
 mod link_format;
 #[cfg(target_os = "macos")]
@@ -21,6 +24,7 @@ mod main_window;
 mod menu;
 mod menu_ids;
 mod navigation;
+mod once;
 #[cfg(target_os = "windows")]
 mod paragraph_format;
 mod pictures;

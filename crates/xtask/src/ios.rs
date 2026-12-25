@@ -13,9 +13,12 @@ use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
 use crate::{
-	docs,
+	app_store, docs,
 	workspace::{MOBILE_CORE_FEATURES, QUICK_PROFILE, QUICK_RUSTC, build_host_ffi_library, project_root, quick_build},
 };
+
+const DEVICE_TARGET: &str = "aarch64-apple-ios";
+const SIMULATOR_TARGET: &str = "aarch64-apple-ios-sim";
 
 #[derive(Parser)]
 #[command(
@@ -36,6 +39,21 @@ struct IosArgs {
 enum IosCommand {
 	/// Build and run Paperback on a simulator or device
 	Run(RunArgs),
+	/// Upload the App Store screenshots in `ios/store_assets/screenshots`, replacing the listing's
+	Screenshots(ScreenshotArgs),
+}
+
+#[derive(Args)]
+struct ScreenshotArgs {
+	/// The App Store version whose listing gets them (default: the Xcode project's)
+	#[arg(long)]
+	version: Option<String>,
+	/// Only this App Store locale, such as en-US or de-DE; repeatable (default: every locale with screenshots)
+	#[arg(long = "lang", value_name = "LOCALE")]
+	locales: Vec<String>,
+	/// Say what would be uploaded and replaced, changing nothing
+	#[arg(long)]
+	dry_run: bool,
 }
 
 #[derive(Args)]
@@ -64,10 +82,19 @@ struct RunArgs {
 
 pub fn ios() -> Result<(), Box<dyn Error>> {
 	let args = IosArgs::parse_from(env::args_os().skip(1));
-	if let Some(IosCommand::Run(args)) = args.command {
-		return run(args);
+	match args.command {
+		Some(IosCommand::Run(args)) => return run(args),
+		Some(IosCommand::Screenshots(args)) => {
+			return app_store::upload_screenshots(&app_store::ScreenshotOptions {
+				version: args.version,
+				locales: args.locales,
+				dry_run: args.dry_run,
+			});
+		}
+		None => {}
 	}
-	prepare(args.release)?;
+	// Xcode can build for either, and fails with "no library for this platform was found" if its slice is missing.
+	prepare(args.release, &[DEVICE_TARGET, SIMULATOR_TARGET])?;
 	println!("iOS build complete.");
 	println!("  XCFramework: ios/paperbackFFI.xcframework");
 	println!("  Swift bindings: ios/Paperback/Generated/paperback.swift");
@@ -76,8 +103,8 @@ pub fn ios() -> Result<(), Box<dyn Error>> {
 	Ok(())
 }
 
-/// Builds the Rust libraries and generates bindings, translations, help, and the local signing config.
-fn prepare(release: bool) -> Result<(), Box<dyn Error>> {
+/// Builds the Rust libraries for `targets` and generates bindings, translations, help, and the local signing config.
+fn prepare(release: bool, targets: &[&str]) -> Result<(), Box<dyn Error>> {
 	let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
 	let root = project_root();
 	fs::write(
@@ -89,8 +116,7 @@ fn prepare(release: bool) -> Result<(), Box<dyn Error>> {
 			mac_signing_file().display()
 		),
 	)?;
-	let status =
-		Command::new("rustup").args(["target", "add", "aarch64-apple-ios", "aarch64-apple-ios-sim"]).status()?;
+	let status = Command::new("rustup").args(["target", "add"]).args(targets).status()?;
 	if !status.success() {
 		return Err("rustup couldn't add the iOS targets".into());
 	}
@@ -133,9 +159,8 @@ fn prepare(release: bool) -> Result<(), Box<dyn Error>> {
 		build_args.extend(QUICK_PROFILE);
 	}
 	let rustc_args: &[&str] = if quick { &QUICK_RUSTC } else { &[] };
-	// Without the simulator slice xcodebuild fails with "no library for this platform was found".
-	for (target, label) in [("aarch64-apple-ios", "device"), ("aarch64-apple-ios-sim", "simulator")] {
-		println!("Building for {target} ({label})...");
+	for target in targets {
+		println!("Building for {target}...");
 		let status = Command::new(&cargo)
 			.current_dir(&root)
 			.args(&build_args)
@@ -147,35 +172,29 @@ fn prepare(release: bool) -> Result<(), Box<dyn Error>> {
 		}
 	}
 	let headers_dir = root.join("ios/Paperback/Generated");
-	let device_lib = root.join(format!("target/aarch64-apple-ios/{profile}/libpaperback_core.a"));
-	let simulator_lib = root.join(format!("target/aarch64-apple-ios-sim/{profile}/libpaperback_core.a"));
 	let xcframework_out = root.join("ios/paperbackFFI.xcframework");
 	if xcframework_out.exists() {
 		fs::remove_dir_all(&xcframework_out)?;
 	}
 	println!("Creating paperbackFFI.xcframework...");
-	let status = Command::new("xcodebuild")
-		.args(["-create-xcframework"])
-		.arg("-library")
-		.arg(&device_lib)
-		.arg("-headers")
-		.arg(&headers_dir)
-		.arg("-library")
-		.arg(&simulator_lib)
-		.arg("-headers")
-		.arg(&headers_dir)
-		.arg("-output")
-		.arg(&xcframework_out)
-		.status()?;
-	if !status.success() {
+	let mut create = Command::new("xcodebuild");
+	create.arg("-create-xcframework");
+	for target in targets {
+		create
+			.arg("-library")
+			.arg(root.join(format!("target/{target}/{profile}/libpaperback_core.a")))
+			.arg("-headers")
+			.arg(&headers_dir);
+	}
+	if !create.arg("-output").arg(&xcframework_out).status()?.success() {
 		return Err("xcodebuild -create-xcframework failed".into());
 	}
 	let po_dir = root.join("po");
 	let ios_dir = root.join("ios/Paperback");
 	if po_dir.is_dir() {
-		if let Err(e) = patois_build::gen_ios_strings(&po_dir, &ios_dir) {
-			println!("Warning: could not generate Localizable.strings: {e}");
-		}
+		// An error here, not a warning, or CI would pass a build shipping without its translations.
+		patois_build::gen_ios_strings(&po_dir, &ios_dir)
+			.map_err(|e| format!("could not generate Localizable.strings: {e}"))?;
 		// iOS only matches a device's language to BCP-47 folder names, not po stems; keep in sync with knownRegions in project.pbxproj and the Localizable.strings variant group.
 		for (from, to) in [("pt_br", "pt-BR"), ("zh_CN", "zh-Hans")] {
 			let from_dir = ios_dir.join(format!("{from}.lproj"));
@@ -289,7 +308,11 @@ fn run(args: RunArgs) -> Result<(), Box<dyn Error>> {
 		}
 		Destination::Simulator(name) => RunTarget::Simulator(find_simulator(name.as_deref())?),
 	};
-	prepare(release)?;
+	let rust_target = match &target {
+		RunTarget::Device(_) => DEVICE_TARGET,
+		RunTarget::Simulator(_) => SIMULATOR_TARGET,
+	};
+	prepare(release, &[rust_target])?;
 	let configuration = if release { "Release" } else { "Debug" };
 	let (name, udid, platform) = match &target {
 		RunTarget::Device(device) => (device.properties.name.clone(), device.hardware.udid.clone(), "iphoneos"),
@@ -505,9 +528,12 @@ fn find_simulator(name: Option<&str>) -> Result<Simulator, Box<dyn Error>> {
 /// It stays outside `dev.paperback.ios`, which Apple only registers IDs under for the maintainer's team.
 fn set_up_signing(root: &Path, team: Option<&str>) -> Result<(), Box<dyn Error>> {
 	let mac_file = mac_signing_file();
-	// Files from before the move out of `dev.paperback.ios` hold an ID that can never register, so redo them.
+	// Redo files from before the move out of `dev.paperback.ios`, which hold an ID that can never register,
+	// and files from before dev builds got their own name.
 	let saved = fs::read_to_string(&mac_file).ok();
-	let usable = saved.is_some_and(|saved| !saved.contains("PAPERBACK_BUNDLE_ID = dev.paperback.ios."));
+	let usable = saved.is_some_and(|saved| {
+		!saved.contains("PAPERBACK_BUNDLE_ID = dev.paperback.ios.") && saved.contains("PAPERBACK_DISPLAY_NAME = ")
+	});
 	if team.is_none() && usable {
 		return Ok(());
 	}
@@ -550,8 +576,10 @@ fn set_up_signing(root: &Path, team: Option<&str>) -> Result<(), Box<dyn Error>>
 		format!(
 			"// Generated by cargo ios run --device. Shared across Paperback checkouts.\n\
 			 // Reuse one bundle ID per team to stay within the free account's App ID limit.\n\
+			 // The name tells this build apart from an App Store copy on the same device.\n\
 			 DEVELOPMENT_TEAM = {team}\n\
-			 PAPERBACK_BUNDLE_ID = {bundle_id}\n"
+			 PAPERBACK_BUNDLE_ID = {bundle_id}\n\
+			 PAPERBACK_DISPLAY_NAME = PaperBackDev\n"
 		),
 	)?;
 	println!("Signing as team {team} with bundle ID {bundle_id}, saved in {}", mac_file.display());
@@ -611,9 +639,10 @@ pub fn ios_release() -> Result<(), Box<dyn Error>> {
 	if !export_options.exists() {
 		return Err("ios/ExportOptions.plist not found".into());
 	}
-	// Command-line settings override local signing config so App Store builds use the project's team and bundle ID.
+	// Command-line settings override local signing config so App Store builds use the project's team, bundle ID and name.
 	let team = checked_in_signing_value(&root, "DEVELOPMENT_TEAM")?;
 	let bundle_id = checked_in_signing_value(&root, "PAPERBACK_BUNDLE_ID")?;
+	let display_name = checked_in_signing_value(&root, "PAPERBACK_DISPLAY_NAME")?;
 	println!("Archiving Paperback.xcodeproj...");
 	let status = Command::new("xcodebuild")
 		.args([
@@ -628,6 +657,7 @@ pub fn ios_release() -> Result<(), Box<dyn Error>> {
 			&archive_path.to_string_lossy(),
 			&format!("DEVELOPMENT_TEAM={team}"),
 			&format!("PAPERBACK_BUNDLE_ID={bundle_id}"),
+			&format!("PAPERBACK_DISPLAY_NAME={display_name}"),
 		])
 		.status()?;
 	if !status.success() {
@@ -664,25 +694,8 @@ pub fn ios_release() -> Result<(), Box<dyn Error>> {
 }
 
 /// Uses the macOS notarization step's API key and variables, so there's one set of credentials to keep.
-/// A missing key is reported here because altool's own message for it is easy to miss.
 fn upload_ipa(ipa: &Path) -> Result<(), Box<dyn Error>> {
-	let key_id = env::var("APPSTORE_API_KEY_ID").unwrap_or_default().trim().to_string();
-	let issuer_id = env::var("APPSTORE_API_ISSUER_ID").unwrap_or_default().trim().to_string();
-	if key_id.is_empty() || issuer_id.is_empty() {
-		return Err("APPSTORE_API_KEY_ID and APPSTORE_API_ISSUER_ID must both be set to upload. 			They are the same values the macOS notarization step uses."
-			.into());
-	}
-	let key_name = format!("AuthKey_{key_id}.p8");
-	let searched = [
-		PathBuf::from("private_keys"),
-		home_dir().join("private_keys"),
-		home_dir().join(".private_keys"),
-		home_dir().join(".appstoreconnect/private_keys"),
-	];
-	if !searched.iter().any(|dir| dir.join(&key_name).exists()) {
-		let places = searched.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
-		return Err(format!("{key_name} not found. altool looks for it in: {places}").into());
-	}
+	let (key_id, issuer_id, _) = api_credentials()?;
 	println!("Uploading to App Store Connect...");
 	let status = Command::new("xcrun")
 		.args([
@@ -707,6 +720,27 @@ fn upload_ipa(ipa: &Path) -> Result<(), Box<dyn Error>> {
 	}
 	println!("Upload complete. The build appears in TestFlight once Apple finishes processing it.");
 	Ok(())
+}
+
+/// The App Store Connect API key's id, its issuer's, and the key file, where altool looks for it. A missing key is reported here because altool's own message for it is easy to miss.
+pub fn api_credentials() -> Result<(String, String, PathBuf), Box<dyn Error>> {
+	let key_id = env::var("APPSTORE_API_KEY_ID").unwrap_or_default().trim().to_string();
+	let issuer_id = env::var("APPSTORE_API_ISSUER_ID").unwrap_or_default().trim().to_string();
+	if key_id.is_empty() || issuer_id.is_empty() {
+		return Err("APPSTORE_API_KEY_ID and APPSTORE_API_ISSUER_ID must both be set. They are the same values the macOS notarization step uses.".into());
+	}
+	let key_name = format!("AuthKey_{key_id}.p8");
+	let searched = [
+		PathBuf::from("private_keys"),
+		home_dir().join("private_keys"),
+		home_dir().join(".private_keys"),
+		home_dir().join(".appstoreconnect/private_keys"),
+	];
+	let Some(path) = searched.iter().map(|dir| dir.join(&key_name)).find(|path| path.exists()) else {
+		let places = searched.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
+		return Err(format!("{key_name} not found. altool looks for it in: {places}").into());
+	};
+	Ok((key_id, issuer_id, path))
 }
 
 fn home_dir() -> PathBuf {

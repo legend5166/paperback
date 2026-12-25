@@ -311,10 +311,10 @@ fn choose(shared: &Shared, scanners: &[ScannerInfo], remembered: &Remembered, of
 
 fn begin(shared: Shared, scanner: &ScannerInfo, settings: ScanSettings, skip_blank_sides: bool) {
 	{
-		let config = shared.config.lock().unwrap();
+		let mut config = shared.config.lock().unwrap();
 		let mut remembered = Remembered::load(&config);
 		remembered.remember(scanner, settings, skip_blank_sides);
-		remembered.save(&config);
+		remembered.save(&mut config);
 	}
 	// Skipping is opt-in for both feeder modes, and even then a page with ink that OCR can't read is kept.
 	let mode = match settings.source {
@@ -1037,12 +1037,12 @@ impl Session {
 	fn scan_with(&mut self, scanner: ScannerInfo) {
 		tracing::info!(from = %self.scanner_id, to = %scanner.id, "the scanner has a new ID; scanning with it");
 		{
-			let config = self.shared.config.lock().unwrap();
+			let mut config = self.shared.config.lock().unwrap();
 			let mut remembered = Remembered::load(&config);
 			let skip_blank_sides =
 				remembered.scanners.remove(&self.scanner_id).is_some_and(|entry| entry.skip_blank_sides);
 			remembered.remember(&scanner, self.settings, skip_blank_sides);
-			remembered.save(&config);
+			remembered.save(&mut config);
 		}
 		self.scanner_id = scanner.id;
 		self.run = None;
@@ -1350,11 +1350,13 @@ pub(crate) fn save_to(
 	if let Some(index) = manager.find_tab_by_path(source) {
 		manager.discard_scan(index, source);
 	} else {
-		store::discard(source, &manager.config.lock().unwrap());
+		store::discard(source, &mut manager.config.lock().unwrap());
 	}
-	if manager.open_file(dm, destination) {
-		manager.place_caret(position);
-	}
+	manager.open_file_then(dm, destination, move |dm, opened| {
+		if opened {
+			dm.lock().unwrap().place_caret(position);
+		}
+	});
 	Ok(())
 }
 
@@ -1390,8 +1392,8 @@ pub(crate) fn offer_unsaved_scans(frame: Frame, dm: &Rc<Mutex<DocumentManager>>,
 				.collect::<Vec<_>>()
 		},
 		move |checked, _| {
-			let config_guard = config.lock().unwrap();
-			let unsaved = store::clear_empty(checked, &config_guard);
+			let mut config_guard = config.lock().unwrap();
+			let unsaved = store::clear_empty(checked, &mut config_guard);
 			drop(config_guard);
 			if !unsaved.is_empty() {
 				ask_about(frame, &dm, &config, &unsaved);
@@ -1413,17 +1415,11 @@ fn ask_about(
 			for scan in unsaved.iter().filter(|scan| scan.state != Recovery::Unreadable) {
 				manager.open_file(dm, &scan.path);
 			}
-			update_title_from_manager(&frame, &manager);
-			manager.focus_document_text();
-			drop(manager);
-			let menu_bar = menu::create_menu_bar(&config.lock().unwrap());
-			frame.set_menu_bar(menu_bar);
-			menu::update_menu_item_states(&frame, true);
 		}
 		UnsavedChoice::Delete => {
-			let config = config.lock().unwrap();
+			let mut config = config.lock().unwrap();
 			for scan in unsaved {
-				store::discard(&scan.path, &config);
+				store::discard(&scan.path, &mut config);
 			}
 		}
 		UnsavedChoice::Later => {}

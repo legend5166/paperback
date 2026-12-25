@@ -17,7 +17,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
-import dev.paperback.android.theme.MyApplicationTheme
+import dev.paperback.android.theme.PaperbackTheme
 import dev.paperback.android.ui.state.MainScreenViewModel
 import uniffi.paperback.setCoreLanguage
 
@@ -30,6 +30,7 @@ class MainActivity : ComponentActivity() {
 		Translations.load(this)
 		// The core's own strings, such as a page's "[Image only…]" line, in the app's language too.
 		setCoreLanguage(Translations.language)
+		vm.followLanguage()
 		enableEdgeToEdge()
 		setContent {
 			val view = LocalView.current
@@ -39,7 +40,7 @@ class MainActivity : ComponentActivity() {
 					installSeekBarRoleDelegate(view)
 				}
 			}
-			MyApplicationTheme {
+			PaperbackTheme {
 				Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
 					MainNavigation()
 				}

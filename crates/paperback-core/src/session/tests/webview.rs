@@ -5,10 +5,14 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use rstest::rstest;
 use zip::{ZipWriter, write::FileOptions};
 
 use super::*;
-use crate::{export::html, util::test_support::TempDir};
+use crate::{
+	export::html,
+	util::{encoding::TextEncoding, test_support::TempDir},
+};
 
 #[test]
 fn webview_target_path_returns_none_for_missing_markdown_file() {
@@ -20,6 +24,7 @@ fn webview_target_path_returns_none_for_missing_markdown_file() {
 		parser_flags: ParserFlags::NONE,
 		parse_settings: ParseSettings::default(),
 		password: String::new(),
+		display: Display::default(),
 	};
 	assert!(session.webview_target_path(0.into(), "C:\\temp").is_none());
 }
@@ -109,6 +114,7 @@ fn extract_resource_returns_false_for_non_epub_files() {
 		parser_flags: ParserFlags::NONE,
 		parse_settings: ParseSettings::default(),
 		password: String::new(),
+		display: Display::default(),
 	};
 	assert_eq!(session.extract_resource("anything", "out.file").ok(), Some(false));
 }
@@ -122,6 +128,7 @@ fn session_with_path(file_path: &str) -> DocumentSession {
 		parser_flags: ParserFlags::NONE,
 		parse_settings: ParseSettings::default(),
 		password: String::new(),
+		display: Display::default(),
 	}
 }
 
@@ -182,6 +189,42 @@ fn view_source_for_markdown_maps_caret_to_current_block() {
 }
 
 #[test]
+fn a_document_and_its_source_are_read_in_the_encoding_chosen() {
+	let dir = TempDir::new("webview");
+	let src = dir.join("notes.md");
+	// "café" in Windows-1252, whose last byte is a Cyrillic letter in Windows-1251.
+	fs::write(&src, b"caf\xE9\n").unwrap();
+	let settings = ParseSettings { encoding: TextEncoding::for_name("windows-1251"), ..ParseSettings::default() };
+	let session = DocumentSession::new(&src.to_string_lossy(), "", "", settings).expect("open markdown");
+	assert!(session.content().contains("cafй"));
+	let view = session.view_source(0.into(), &dir.to_string_lossy()).expect("markdown source");
+	assert_eq!(fs::read_to_string(&view.path).unwrap(), "cafй\n");
+	let target = session.webview_target_path(0.into(), &dir.to_string_lossy()).expect("a web view target");
+	assert!(fs::read_to_string(&target.path).unwrap().contains("cafй"));
+}
+
+#[rstest]
+#[case("page.html", "<p>caf\u{E9}</p>")]
+#[case("notes.rst", "caf\u{E9}")]
+#[case("notes.txt", "caf\u{E9}")]
+fn every_bare_text_format_takes_an_encoding(#[case] name: &str, #[case] text: &str) {
+	let dir = TempDir::new("text-encoding");
+	let src = dir.join(name);
+	fs::write(&src, text.as_bytes()).unwrap();
+	let settings = ParseSettings { encoding: TextEncoding::for_name("windows-1252"), ..ParseSettings::default() };
+	let session = DocumentSession::new(&src.to_string_lossy(), "", "", settings).expect("open text");
+	assert!(session.takes_text_encoding());
+	assert!(session.content().contains("cafÃ©"), "{}", session.content());
+}
+
+#[test]
+fn a_zip_of_pages_takes_no_encoding() {
+	let mut session = session_with_path("newspaper.ZIP");
+	session.parser_flags = ParserFlags::SUPPORTS_TEXT_ENCODING;
+	assert!(!session.takes_text_encoding());
+}
+
+#[test]
 fn extract_resource_for_missing_epub_returns_error() {
 	let session = DocumentSession {
 		handle: sample_session(ParserFlags::NONE).handle,
@@ -191,6 +234,7 @@ fn extract_resource_for_missing_epub_returns_error() {
 		parser_flags: ParserFlags::NONE,
 		parse_settings: ParseSettings::default(),
 		password: String::new(),
+		display: Display::default(),
 	};
 	assert!(session.extract_resource("x", "y").is_err());
 }
@@ -261,6 +305,45 @@ fn webview_target_path_extracts_sibling_image_resources() {
 	assert!(section_content.contains("Images/cover.jpg"));
 	let image_path = Path::new(&target.path).parent().unwrap().parent().unwrap().join("Images/cover.jpg");
 	assert!(image_path.exists(), "expected image extracted at {}", image_path.display());
+}
+
+/// A backslash separates folders only on Windows, where a section named `..\..\x` was written above the temp folder.
+#[test]
+fn webview_target_path_keeps_a_section_inside_the_temp_folder() {
+	let dir = TempDir::new("webview_escape");
+	let epub_path = dir.join("escape.epub");
+	let mut writer = ZipWriter::new(File::create(&epub_path).unwrap());
+	let opts = FileOptions::<()>::default();
+	writer.start_file("META-INF/container.xml", opts).unwrap();
+	writer
+		.write_all(
+			br#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+	<rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+		)
+		.unwrap();
+	writer.start_file("content.opf", opts).unwrap();
+	writer
+		.write_all(
+			br#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="3.0">
+	<manifest><item id="chapter1" href="..\..\escaped.xhtml" media-type="application/xhtml+xml"/></manifest>
+	<spine><itemref idref="chapter1"/></spine>
+</package>"#,
+		)
+		.unwrap();
+	writer.start_file(r"..\..\escaped.xhtml", opts).unwrap();
+	writer
+		.write_all(br#"<html xmlns="http://www.w3.org/1999/xhtml"><body><p>Chapter text.</p></body></html>"#)
+		.unwrap();
+	writer.finish().unwrap();
+	let session =
+		DocumentSession::new(&epub_path.to_string_lossy(), "", "", ParseSettings::default()).expect("parse test epub");
+	let temp_dir = dir.join("temp");
+	let target = session.webview_target_path(0.into(), &temp_dir.to_string_lossy()).expect("webview target");
+	assert!(!dir.join("escaped.xhtml").exists(), "the section was written outside the temp folder");
+	assert!(fs::read_to_string(&target.path).unwrap().contains("Chapter text."), "the section still shows");
 }
 
 fn build_epub_with_linked_sections(dir: &Path) -> PathBuf {

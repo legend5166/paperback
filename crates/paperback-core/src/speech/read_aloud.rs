@@ -4,6 +4,7 @@
 use std::{
 	collections::VecDeque,
 	mem,
+	ops::Range,
 	sync::{
 		Arc, Mutex, MutexGuard, PoisonError,
 		atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -12,9 +13,10 @@ use std::{
 	thread,
 };
 
-use super::{SpeechEngine, SpeechRequest, SpeechRule, Voice, apply_rules};
+use super::{SpeechEngine, SpeechRequest, SpeechRule, TextMap, Voice, apply_rules, dictionary::replace};
 use crate::{
 	document::{DocLen, DocPos},
+	math,
 	session::{DocumentSession, SegmentDirectionFfi},
 };
 
@@ -43,6 +45,8 @@ pub(crate) struct SpeechParagraph {
 	pub start: DocPos,
 	pub text_start: DocPos,
 	pub text: String,
+	/// Its formulas, as the bytes of `text` each takes up and its `MathML`.
+	pub formulas: Vec<(Range<usize>, String)>,
 }
 
 /// A paragraph's audio, ready to play.
@@ -72,8 +76,8 @@ struct Shared {
 	ready: Mutex<VecDeque<(u64, SpokenParagraph)>>,
 	/// Paragraphs handed to the worker in this generation.
 	queued: AtomicUsize,
-	/// Paragraphs played, or skipped because the engine failed, in this generation, so read aloud knows how far ahead it is.
-	played: AtomicUsize,
+	/// Paragraphs played, or skipped because the engine failed, so read aloud knows how far ahead it is. Kept with its generation, under one lock, so a paragraph of a reading cut off between the feed's generation check and its count isn't counted into the next.
+	played: Mutex<Played>,
 	/// No more paragraphs will come in this generation.
 	last_queued: AtomicBool,
 	playing_paragraph: AtomicUsize,
@@ -82,6 +86,12 @@ struct Shared {
 	has_position: AtomicBool,
 	finished: AtomicBool,
 	errors: Mutex<Vec<String>>,
+}
+
+#[derive(Default)]
+struct Played {
+	generation: u64,
+	count: usize,
 }
 
 /// Words as their start and end in the document.
@@ -100,6 +110,17 @@ impl Shared {
 
 	fn words(&self) -> MutexGuard<'_, Words> {
 		self.words.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	fn played(&self) -> MutexGuard<'_, Played> {
+		self.played.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	fn count_played(&self, generation: u64) {
+		let mut played = self.played();
+		if played.generation == generation {
+			played.count += 1;
+		}
 	}
 
 	fn start_word(&self, word: (DocPos, DocPos)) {
@@ -185,9 +206,7 @@ impl ReadAloud {
 
 	/// Prepares paragraphs until [`AHEAD`] are waiting beyond the one playing. Call it often, such as on the timer that moves the caret.
 	pub fn refill(&mut self, session: &DocumentSession) {
-		while self.shared.queued.load(Ordering::SeqCst).saturating_sub(self.shared.played.load(Ordering::SeqCst))
-			<= AHEAD
-		{
+		while self.shared.queued.load(Ordering::SeqCst).saturating_sub(self.shared.played().count) <= AHEAD {
 			let Some(after) = self.queued_up_to else { return };
 			let Some(next) =
 				session.speech_paragraph(after, SegmentDirectionFfi::Next).filter(|next| next.start > after)
@@ -247,10 +266,10 @@ impl ReadAloud {
 	}
 
 	fn reset(&mut self) {
-		self.shared.generation.fetch_add(1, Ordering::SeqCst);
+		let generation = self.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
 		self.shared.ready().clear();
 		self.shared.queued.store(0, Ordering::SeqCst);
-		self.shared.played.store(0, Ordering::SeqCst);
+		*self.shared.played() = Played { generation, count: 0 };
 		self.shared.last_queued.store(false, Ordering::SeqCst);
 		self.shared.has_position.store(false, Ordering::SeqCst);
 		self.shared.words().started.clear();
@@ -329,7 +348,7 @@ impl AudioFeed {
 					return FeedSample::Sample(sample);
 				}
 				self.playing = None;
-				self.shared.played.fetch_add(1, Ordering::SeqCst);
+				self.shared.count_played(self.generation);
 			}
 			let next = self.shared.ready().pop_front();
 			match next {
@@ -346,7 +365,7 @@ impl AudioFeed {
 				// Left over from an earlier reading.
 				Some(_) => {}
 				None if self.shared.last_queued.load(Ordering::SeqCst)
-					&& self.shared.played.load(Ordering::SeqCst) >= self.shared.queued.load(Ordering::SeqCst) =>
+					&& self.shared.played().count >= self.shared.queued.load(Ordering::SeqCst) =>
 				{
 					self.shared.finished.store(true, Ordering::SeqCst);
 					return FeedSample::Done;
@@ -371,7 +390,16 @@ fn from_caret(paragraph: &SpeechParagraph, position: DocPos) -> Option<SpeechPar
 		return None;
 	}
 	let text_start = paragraph.text_start + DocLen::from_raw(at);
-	Some(SpeechParagraph { start: text_start, text_start, text: chars[at..].iter().collect() })
+	let text: String = chars[at..].iter().collect();
+	let left_out = paragraph.text.len() - text.len();
+	// One the caret is inside has only its end left, which can't be said as math.
+	let formulas = paragraph
+		.formulas
+		.iter()
+		.filter(|(range, _)| range.start >= left_out)
+		.map(|(range, mathml)| (range.start - left_out..range.end - left_out, mathml.clone()))
+		.collect();
+	Some(SpeechParagraph { start: text_start, text_start, text, formulas })
 }
 
 fn synthesize_jobs(engine: &dyn SpeechEngine, jobs: &Receiver<Job>, shared: &Shared) {
@@ -388,10 +416,24 @@ fn synthesize_jobs(engine: &dyn SpeechEngine, jobs: &Receiver<Job>, shared: &Sha
 			Err(error) => {
 				shared.errors.lock().unwrap_or_else(PoisonError::into_inner).push(format!("{error:#}"));
 				// Counted as played, so reading moves on past it.
-				shared.played.fetch_add(1, Ordering::SeqCst);
+				shared.count_played(job.generation);
 			}
 		}
 	}
+}
+
+/// `text` with `formulas`, the bytes each takes up and its `MathML`, in words, whatever they are shown as, since a voice says symbols poorly and braille not at all. In a language `MathCAT` has no words in they are `AsciiMath`. An empty language is the app's.
+pub(crate) fn spoken_formulas(text: &str, formulas: &[(Range<usize>, String)], language: &str) -> (String, TextMap) {
+	let mut map = TextMap::default();
+	if formulas.is_empty() {
+		return (text.to_string(), map);
+	}
+	let language = if language.is_empty() { patois::locale() } else { language.to_string() };
+	let said = formulas.iter().filter_map(|(range, mathml)| {
+		Some((range.clone(), math::spoken(mathml, &language).or_else(|| math::ascii_math(mathml))?))
+	});
+	let spoken = replace(text, said, |words, out| out.push_str(words), &mut map);
+	(spoken.unwrap_or_else(|| text.to_string()), map)
 }
 
 fn speak(
@@ -399,7 +441,9 @@ fn speak(
 	paragraph: &SpeechParagraph,
 	settings: &ReadAloudSettings,
 ) -> anyhow::Result<SpokenParagraph> {
-	let (text, map) = apply_rules(&settings.rules, &paragraph.text, settings.voice.as_ref());
+	let language = settings.voice.as_ref().map_or("", |voice| voice.language.as_str());
+	let (text, formulas) = spoken_formulas(&paragraph.text, &paragraph.formulas, language);
+	let (text, map) = apply_rules(&settings.rules, &text, settings.voice.as_ref());
 	let request = SpeechRequest {
 		text,
 		voice: settings.voice.as_ref().map(|voice| voice.id.clone()),
@@ -413,8 +457,8 @@ fn speak(
 	while let Some(chunk) = synthesis.next_chunk() {
 		let chunk = chunk?;
 		for word in &chunk.words {
-			let start = DocLen::from_raw(map.to_original(word.text_offset));
-			let end = DocLen::from_raw(map.to_original_end(word.text_offset + word.text_len));
+			let start = DocLen::from_raw(formulas.to_original(map.to_original(word.text_offset)));
+			let end = DocLen::from_raw(formulas.to_original_end(map.to_original_end(word.text_offset + word.text_len)));
 			words.push((samples.len() + word.sample, paragraph.text_start + start, paragraph.text_start + end));
 		}
 		samples.extend_from_slice(&chunk.samples);
@@ -435,7 +479,10 @@ mod tests {
 	use std::time::{Duration, Instant};
 
 	use super::*;
-	use crate::speech::{AudioChunk, MatchType, RuleScope, Synthesis, WordBoundary};
+	use crate::{
+		document::{DocumentBuffer, Marker, MarkerType},
+		speech::{AudioChunk, MatchType, RuleScope, Synthesis, WordBoundary},
+	};
 
 	const SAMPLES_PER_CHAR: usize = 10;
 
@@ -539,6 +586,26 @@ mod tests {
 		let starts: Vec<usize> = paragraphs.iter().map(|p| p.get()).collect();
 		assert_eq!(starts, [text.find("four").unwrap(), text.find("Five").unwrap()]);
 		assert!(reader.progress().finished);
+	}
+
+	#[test]
+	fn formulas_are_said_in_words_and_followed_as_a_whole() {
+		let mut buffer = DocumentBuffer::with_content("  So \u{2801}\u{2802}, and a.".to_string());
+		let mathml = "<math><msup><mi>x</mi><mn>2</mn></msup></math>".to_string();
+		buffer.add_marker(Marker::new(MarkerType::Formula, 5.into()).with_reference(mathml).with_length(2.into()));
+		let session = DocumentSession::from_buffer(buffer);
+		let english = Voice { id: "v".into(), name: "v".into(), language: "en-US".into() };
+		let settings = ReadAloudSettings { voice: Some(english), ..ReadAloudSettings::default() };
+		let mut reader = read_aloud();
+		let mut feed = reader.start(&session, DocPos::ZERO, settings.clone()).expect("there is text to read");
+		let (samples, _) = play(&mut reader, &session, &mut feed);
+		assert_eq!(spoken(&samples), "So x squared, and a.");
+		let words: Vec<(usize, usize)> =
+			reader.take_started_words().into_iter().map(|(start, end)| (start.get(), end.get())).collect();
+		assert_eq!(words, [(2, 4), (5, 7), (5, 8), (9, 12), (13, 15)]);
+		let mut feed = reader.start(&session, 6.into(), settings).expect("there is text to read");
+		let (samples, _) = play(&mut reader, &session, &mut feed);
+		assert!(!spoken(&samples).contains("squared"), "half a formula isn't said as the whole one");
 	}
 
 	#[test]

@@ -4,7 +4,8 @@ use serde::{Deserialize, Serialize};
 
 use super::shortcuts::{KeyChord, ShortcutsConfig, default_window_hotkey};
 use crate::{
-	document::{DocPos, PageLayout},
+	anchor::Anchor,
+	document::{DocLen, DocPos, PageLayout},
 	session::SegmentTypeFfi,
 	speech::SpeechRule,
 };
@@ -78,6 +79,23 @@ pub struct StoredBookmark {
 	/// An audiobook's text is a blank line per chapter, so every bookmark in a chapterless MP3 has the same position and only the playback time tells them apart.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub audio_ms: Option<u64>,
+}
+
+/// The text a document's positions were saved against, and what finds them again in another (#1425).
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct SavedText {
+	pub hash: String,
+	pub len: DocLen,
+	/// Sorted by position.
+	#[serde(default)]
+	pub places: Vec<SavedPlace>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct SavedPlace {
+	pub at: DocPos,
+	#[serde(flatten)]
+	pub anchor: Anchor,
 }
 
 const fn default_true() -> bool {
@@ -248,6 +266,9 @@ pub struct DocumentConfig {
 	pub bookmarks: Vec<StoredBookmark>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub temporary_bookmark: Option<DocPos>,
+	/// An audiobook chapter is one blank line of text, so without the playback time the temporary bookmark could only return to the chapter's start.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub temporary_bookmark_audio_ms: Option<u64>,
 	#[serde(default, skip_serializing_if = "String::is_empty")]
 	pub format: String,
 	#[serde(default, skip_serializing_if = "String::is_empty")]
@@ -257,6 +278,9 @@ pub struct DocumentConfig {
 	/// Whether the document's own starting position has been offered, so it's taken once and never over Paperback's.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub start_position_used: bool,
+	/// Whether the document's own notes have been taken into its bookmarks, so a note the reader deletes stays deleted.
+	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+	pub notes_used: bool,
 	/// Decides whether a document opened from a link is downloaded again at startup.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub download_size: Option<u64>,
@@ -270,6 +294,14 @@ pub struct DocumentConfig {
 	/// Overrides the app's page layout for this document alone.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub page_layout: Option<PageLayout>,
+	/// Overrides the app's braille table for this braille book alone, and whatever the book says or looks to be in.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub braille_table: Option<String>,
+	/// What the reader said this text document is in, where detecting its encoding got it wrong.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub encoding: Option<String>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub text: Option<SavedText>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

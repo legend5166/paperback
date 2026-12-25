@@ -13,9 +13,10 @@ use crate::{audio_player::AudioPlayer, text_window::CtrlPos};
 
 mod announce;
 
-#[cfg(not(target_os = "macos"))]
-pub use announce::announce_for_selection_command;
-pub use announce::{announce, announce_for_command, announce_waiting_for_command, page_announcement};
+pub use announce::{
+	announce, announce_for_command, announce_for_selection_command, announce_text_for_command,
+	announce_waiting_for_command, page_announcement,
+};
 use announce::{format_nav_found_message, nav_announcements};
 
 /// Owned so it outlives the `DocumentManager` lock: built while a tab is borrowed, persisted after the lock drops.
@@ -127,7 +128,7 @@ fn seek_audio_to_position(tab: &mut DocumentTab, offset: DocPos) {
 
 pub fn persist_navigation_history(config: &Rc<Mutex<ConfigManager>>, update: Option<&HistoryUpdate>) {
 	if let Some((path_str, history, history_index)) = update {
-		let cfg = config.lock().unwrap();
+		let mut cfg = config.lock().unwrap();
 		cfg.set_navigation_history(path_str, history, *history_index);
 	}
 }
